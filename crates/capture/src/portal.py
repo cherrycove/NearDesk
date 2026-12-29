@@ -18,6 +18,16 @@ def watch_closed(bus, dest, session, loop):
                                    bus_name=dest, path=session)
 
 
+def release_inputs(rd, session, held, buttons):
+    for items, notify in ((held, rd.NotifyKeyboardKeycode), (buttons, rd.NotifyPointerButton)):
+        for item in list(items):
+            try:
+                notify(session, {}, item, 0)
+            except dbus.DBusException:
+                pass  # Session may already be revoked.
+            items.discard(item)
+
+
 def main():
     size = (1, 1)
     DBusGMainLoop(set_as_default=True)
@@ -69,12 +79,7 @@ def main():
 
 
     def release():
-        for key in list(held):
-            rd.NotifyKeyboardKeycode(session, {}, key, 0)
-            held.discard(key)
-        for button in list(buttons):
-            rd.NotifyPointerButton(session, {}, button, 0)
-            buttons.discard(button)
+        release_inputs(rd, session, held, buttons)
 
 
     def control(stream, condition):

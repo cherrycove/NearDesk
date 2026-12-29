@@ -147,7 +147,16 @@ pub enum ControlMessage {
     },
     HandshakeReq(HandshakeRequest),
     HandshakeResp(HandshakeResponse),
-    Input(InputEvent),
+    Input(u64, InputEvent),
+    Access {
+        epoch: u64,
+        control: bool,
+        clipboard: bool,
+    },
+    ClipboardPreference {
+        epoch: u64,
+        enabled: bool,
+    },
     RequestKeyframe {
         reason: KeyframeReason,
     },

@@ -1,0 +1,8 @@
+[Desktop Entry]
+Type=Application
+Name=Remote Assist
+Comment=Share a desktop with approval or connect using a ticket
+Exec=/usr/bin/remote-assist
+Icon=remote-assist
+Terminal=false
+Categories=Network;RemoteAccess;

@@ -1,3 +1,4 @@
+const MAX_READERS: usize = 16;
 use std::collections::{BTreeMap, VecDeque};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -231,7 +232,7 @@ impl VideoStreamReceiver {
                             pending.insert(frame);
                         }
                     }
-                    result=conn.accept_uni(), if readers.len()<4=>{
+                    result=conn.accept_uni(), if readers.len()<MAX_READERS=>{
                         let Ok(mut stream)=result else {break};
                         readers.spawn(async move{
                             tokio::time::timeout(Duration::from_secs(2),read_video_uni_stream(&mut stream)).await
@@ -404,7 +405,7 @@ pub struct AckWindow {
 impl Default for AckWindow {
     fn default() -> Self {
         Self {
-            limit: 16,
+            limit: MAX_READERS,
             timeout: Duration::from_millis(500),
             smoothed: None,
         }
@@ -421,7 +422,7 @@ impl AckWindow {
         let budget = smooth.max(sample).min(10000.);
         self.limit = (((budget + 25.) / (period.as_secs_f32() * 1000.).max(1.)).ceil() as usize
             + 2)
-        .clamp(4, 16);
+        .clamp(4, MAX_READERS);
         self.timeout = Duration::from_millis((budget * 3.).ceil().max(150.) as u64);
     }
 }

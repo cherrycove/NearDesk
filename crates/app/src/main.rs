@@ -1,4 +1,5 @@
 mod bench;
+mod clipboard;
 mod flow;
 mod input_map;
 mod latest_frame;
@@ -39,6 +40,12 @@ struct Options {
     static_pattern: bool,
     #[arg(long)]
     headless_loopback_bench: bool,
+    /// Only valid for the in-process loopback benchmark. Never authorizes a desktop.
+    #[arg(long, requires = "headless_loopback_bench")]
+    auto_accept: bool,
+    /// Override automatic macOS / non-macOS modifier translation.
+    #[arg(long,action=clap::ArgAction::Set)]
+    swap_cmd_ctrl: Option<bool>,
     #[arg(long,default_value_t=60,value_parser=clap::value_parser!(u32).range(5..=100000))]
     frames: u32,
     #[arg(long,default_value_t=1280,value_parser=clap::value_parser!(u32).range(64..=3840))]
@@ -109,6 +116,7 @@ fn main() -> anyhow::Result<()> {
                 video: None,
                 render: Default::default(),
                 input: Default::default(),
+                input_epoch: 0,
             };
             if let Some(mode) = app.opts.mode
                 && (mode == Mode::Host || !app.opts.ticket.is_empty())
@@ -129,6 +137,7 @@ struct Desktop {
     video: Option<render::Video>,
     render: RenderStats,
     input: input_map::RemoteInput,
+    input_epoch: u64,
 }
 
 #[derive(Default)]
@@ -185,6 +194,7 @@ impl Desktop {
             Mode::Client => session::start_client_session(
                 &self.handle,
                 ClientOptions {
+                    mapping: o.swap_cmd_ctrl,
                     relay,
                     ticket: o.ticket.clone(),
                 },
@@ -206,7 +216,7 @@ impl eframe::App for Desktop {
             ui.separator();
             ui.heading("Share this screen");
             ui.label(
-                "Anyone with the ticket can view and control your desktop until you disconnect.",
+                "Review every connection. Control shares new clipboard text both ways by default (1 MiB).",
             );
             ui.checkbox(&mut self.opts.synthetic, "Test pattern with input disabled");
             if ui.button("Share screen").clicked() {
@@ -223,10 +233,84 @@ impl eframe::App for Desktop {
             return;
         };
         let t = active.snapshot();
+        if let Some((id, node)) = &t.pending {
+            egui::Window::new("Incoming connection")
+                .collapsible(false)
+                .resizable(false)
+                .show(ui.ctx(), |ui| {
+                    ui.heading(format!("Authenticated NodeId {node}"));
+                    ui.label("Verify the caller. No answer within 30 seconds denies access.");
+                    ui.label(if t.clipboard {
+                        "Control also syncs NEW clipboard text both ways (1 MiB)."
+                    } else {
+                        "Clipboard disabled."
+                    });
+                    ui.horizontal_wrapped(|ui| {
+                        for (name, choice) in [
+                            ("Allow control", Some(true)),
+                            ("View only", Some(false)),
+                            ("Reject", None),
+                        ] {
+                            if ui.button(name).clicked() {
+                                active.answer(*id, choice);
+                            }
+                        }
+                    });
+                });
+        }
         let disconnect = ui
             .horizontal_wrapped(|ui| {
                 let exit = ui.button("Disconnect").clicked();
                 ui.strong(t.state.to_string());
+                if !t.local_id.is_empty() {
+                    ui.label(format!("My NodeId {}", t.local_id));
+                }
+                if t.state == session::ConnectionState::Connected {
+                    ui.colored_label(
+                        egui::Color32::ORANGE,
+                        egui::RichText::new(if t.control {
+                            "REMOTE CONTROL"
+                        } else {
+                            "VIEW ONLY"
+                        })
+                        .strong()
+                        .size(18.),
+                    );
+                    if t.ticket.is_some() {
+                        if ui
+                            .button(if t.control {
+                                "Switch to view only"
+                            } else {
+                                "Allow control"
+                            })
+                            .clicked()
+                        {
+                            active.set_control(!t.control);
+                        }
+                    } else {
+                        let mut mapping = t.mapping;
+                        if ui.checkbox(&mut mapping, "Cmd ↔ Ctrl").changed() {
+                            active.set_mapping(mapping);
+                            self.input = Default::default();
+                        }
+                    }
+                }
+                let mut enabled = t.clipboard;
+                if ui
+                    .checkbox(&mut enabled, "Sync new text both ways (1 MiB)")
+                    .changed()
+                {
+                    active.set_clipboard(enabled);
+                }
+                ui.label(if t.sync_epoch().is_some() {
+                    "Clipboard allowed"
+                } else {
+                    "Clipboard paused"
+                });
+                if !t.control || self.input_epoch != t.host_epoch {
+                    self.input_epoch = t.host_epoch;
+                    self.input = Default::default();
+                }
                 if t.state == session::ConnectionState::Connected {
                     self.render.tick();
                     let rtt = t
@@ -281,9 +365,23 @@ impl eframe::App for Desktop {
             return;
         }
         if let Some(ticket) = t.ticket {
+            if t.state == session::ConnectionState::Connected {
+                ui.heading(if t.control {
+                    "Sharing screen and input"
+                } else {
+                    "Sharing screen only"
+                });
+                return;
+            }
+            if t.state == session::ConnectionState::Connecting {
+                ui.label("Connection request in progress");
+                return;
+            }
             ui.heading("Private connection ticket");
             ui.label("Only share with someone you trust. Disconnect to revoke access.");
-            if ui.button("Copy Ticket").clicked() {
+            if t.state == session::ConnectionState::HostingWaiting
+                && ui.button("Copy Ticket").clicked()
+            {
                 ui.ctx().copy_text(ticket.clone())
             }
             ui.monospace(ticket);
@@ -300,8 +398,22 @@ impl eframe::App for Desktop {
                     self.render.count += 1;
                     self.render.ms = now.elapsed().as_secs_f32() * 1000.;
                 }
-                ui.ctx().input(|i| self.input.forward(i, rect, active));
+                if t.control {
+                    ui.ctx().input(|i| self.input.forward(i, rect, active));
+                }
             }
         }
     }
+}
+
+#[test]
+fn automation_never_authorizes_remote_host() {
+    assert!(Options::try_parse_from(["app", "--mode", "host", "--auto-accept"]).is_err());
+    assert!(Options::try_parse_from(["app", "--headless-loopback-bench", "--auto-accept"]).is_ok());
+    assert_eq!(
+        Options::try_parse_from(["app", "--swap-cmd-ctrl", "false"])
+            .unwrap()
+            .swap_cmd_ctrl,
+        Some(false)
+    );
 }

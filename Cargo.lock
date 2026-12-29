@@ -4578,9 +4578,11 @@ name = "remote-assist-app"
 version = "0.1.0"
 dependencies = [
  "anyhow",
+ "arboard",
  "bytemuck",
  "clap",
  "eframe",
+ "iroh",
  "parking_lot",
  "rand 0.9.5",
  "remote-assist-capture",

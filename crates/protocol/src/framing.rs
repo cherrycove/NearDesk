@@ -137,7 +137,7 @@ mod tests {
             [42u8; 16],
         );
         let encoded = ticket.encode_string().expect("encode ticket");
-        assert!(encoded.starts_with("ra2:"));
+        assert!(encoded.starts_with("ra3:"));
         let decoded = ConnectionTicket::decode_string(&encoded).expect("decode ticket");
         assert_eq!(ticket, decoded);
 
@@ -189,20 +189,29 @@ mod tests {
     #[test]
     fn control_message_roundtrip() {
         let msgs = [
-            ControlMessage::Input(InputEvent::MouseMove {
-                x: 0.25,
-                y: 0.75,
-                display_id: 0,
-            }),
-            ControlMessage::Input(InputEvent::MouseButton {
-                button: MouseButton::Left,
-                pressed: true,
-            }),
-            ControlMessage::Input(InputEvent::Key {
-                code: PhysicalKey::ControlLeft,
-                pressed: true,
-            }),
-            ControlMessage::Input(InputEvent::ReleaseAllModifiers),
+            ControlMessage::Input(
+                1,
+                InputEvent::MouseMove {
+                    x: 0.25,
+                    y: 0.75,
+                    display_id: 0,
+                },
+            ),
+            ControlMessage::Input(
+                1,
+                InputEvent::MouseButton {
+                    button: MouseButton::Left,
+                    pressed: true,
+                },
+            ),
+            ControlMessage::Input(
+                1,
+                InputEvent::Key {
+                    code: PhysicalKey::ControlLeft,
+                    pressed: true,
+                },
+            ),
+            ControlMessage::Input(1, InputEvent::ReleaseAllModifiers),
             ControlMessage::RequestKeyframe {
                 reason: KeyframeReason::PacketLoss,
             },

@@ -19,10 +19,10 @@ pub use ticket::{ConnectionTicket, TICKET_PREFIX};
 pub use video::{CodecKind, PixelFormat, VideoFrameHeader};
 
 /// Current wire protocol version.
-pub const PROTOCOL_VERSION: u16 = 2;
+pub const PROTOCOL_VERSION: u16 = 3;
 
 /// ALPN identifier negotiated over iroh QUIC/TLS 1.3.
-pub const REMOTE_ASSIST_ALPN: &[u8] = b"remote-assist/m2/2-stream";
+pub const REMOTE_ASSIST_ALPN: &[u8] = b"remote-assist/m3/3-stream";
 
 /// Upper bound for a single framed control message (1 MiB).
 pub const MAX_CONTROL_MESSAGE_BYTES: usize = 1024 * 1024;

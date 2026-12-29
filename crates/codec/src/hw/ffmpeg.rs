@@ -56,13 +56,14 @@ fn run(mut cmd: Command, bytes: &[u8], limit: usize) -> Option<Vec<u8>> {
     })
 }
 
-// One bounded worker per child. The caller can kill a hung child even if
+// Independent bounded reader and writer per child. The caller can kill a hung child even if
 // its stdin or stdout blocks. FFmpeg's framecrc tee reports one packet size
 // per access unit before the elementary stream is flushed to stdout.
 struct Pipe {
     child: std::process::Child,
     tx: mpsc::SyncSender<std::sync::Arc<Vec<u8>>>,
     rx: mpsc::Receiver<Vec<u8>>,
+    written: mpsc::Receiver<()>,
 }
 impl Drop for Pipe {
     fn drop(&mut self) {
@@ -86,11 +87,17 @@ impl Pipe {
         let mut output = child.stdout.take()?;
         let mut meta = child.stderr.take().map(BufReader::new);
         let (tx, requests) = mpsc::sync_channel::<std::sync::Arc<Vec<u8>>>(1);
+        let (ack, written) = mpsc::sync_channel(1);
         let (results, rx) = mpsc::sync_channel(1);
         std::thread::spawn(move || -> Option<()> {
             for bytes in requests {
                 input.write_all(&bytes).ok()?;
-                drop(bytes);
+                ack.send(()).ok()?;
+            }
+            Some(())
+        });
+        std::thread::spawn(move || -> Option<()> {
+            loop {
                 let size = if let Some(lines) = meta.as_mut() {
                     loop {
                         let mut line = String::new();
@@ -113,13 +120,28 @@ impl Pipe {
                 output.read_exact(&mut packet).ok()?;
                 results.send(packet).ok()?;
             }
-            Some(())
         });
-        Some(Self { child, tx, rx })
+        Some(Self {
+            child,
+            tx,
+            rx,
+            written,
+        })
     }
-    fn exchange(&self, bytes: std::sync::Arc<Vec<u8>>) -> Option<Vec<u8>> {
-        self.tx.try_send(bytes).ok()?;
-        self.rx.recv_timeout(Duration::from_secs(4)).ok()
+    fn exchange(slot: &mut Option<Self>, bytes: std::sync::Arc<Vec<u8>>) -> Option<Vec<u8>> {
+        let pipe = slot.as_ref()?;
+        let deadline = Instant::now() + Duration::from_secs(4);
+        let remaining = || deadline.saturating_duration_since(Instant::now());
+        let result = pipe
+            .tx
+            .try_send(bytes)
+            .ok()
+            .and_then(|_| pipe.written.recv_timeout(remaining()).ok())
+            .and_then(|_| pipe.rx.recv_timeout(remaining()).ok());
+        if result.is_none() {
+            *slot = None;
+        }
+        result
     }
 }
 
@@ -182,8 +204,8 @@ impl Codec {
         c
     }
     fn compress(&mut self, raw: std::sync::Arc<Vec<u8>>) -> Option<Vec<u8>> {
-        if let Some(pipe) = &self.pipe {
-            return pipe.exchange(raw);
+        if self.pipe.is_some() {
+            return Pipe::exchange(&mut self.pipe, raw);
         }
         let (codec, pix) = self.format();
         let mut c = self.command();
@@ -270,7 +292,7 @@ impl Codec {
             &format!("[f=framecrc:flush_packets=1]pipe:2|[f={codec}:flush_packets=1]pipe:1"),
         ]);
         self.pipe = Some(Pipe::start(c, None)?);
-        self.pipe.as_ref()?.exchange(raw)
+        Pipe::exchange(&mut self.pipe, raw)
     }
     fn expand(&mut self, data: &[u8], size: usize) -> Option<Vec<u8>> {
         // An AUD ends this AU in the parser. A local filler NAL spans FFmpeg's
@@ -283,8 +305,8 @@ impl Codec {
         });
         bytes.resize(bytes.len() + 32768, 255);
         bytes.push(128);
-        if let Some(pipe) = &self.pipe {
-            return pipe.exchange(bytes.into());
+        if self.pipe.is_some() {
+            return Pipe::exchange(&mut self.pipe, bytes.into());
         }
         let (codec, pix) = self.format();
         let mut c = self.command();
@@ -330,7 +352,7 @@ impl Codec {
             "pipe:1",
         ]);
         self.pipe = Some(Pipe::start(c, Some(size))?);
-        self.pipe.as_ref()?.exchange(bytes.into())
+        Pipe::exchange(&mut self.pipe, bytes.into())
     }
 }
 
@@ -615,4 +637,33 @@ fn interoperate_with_openh264() {
     }
     hw_enc.pipe.as_mut().unwrap().child.kill().unwrap();
     assert!(hw_enc.encode(&cap.capture_frame().unwrap()).is_err());
+}
+
+#[cfg(all(test, unix))]
+#[test]
+fn drains_output_before_stdin_and_discards_failed_pipe() {
+    let mut cmd = Command::new("python3");
+    cmd.args(["-c","import sys; sys.stdout.buffer.write(bytes(1048576)); sys.stdout.flush(); sys.stdin.buffer.read(1048576)"]);
+    let mut pipe = Pipe::start(cmd, Some(1048576));
+    assert_eq!(
+        Pipe::exchange(&mut pipe, vec![42; 1048576].into())
+            .unwrap()
+            .len(),
+        1048576
+    );
+    assert!(Pipe::exchange(&mut pipe, vec![42].into()).is_none());
+    assert!(pipe.is_none());
+}
+
+#[cfg(all(test, unix))]
+#[test]
+fn blocked_writer_shares_four_second_deadline() {
+    let mut cmd = Command::new("python3");
+    cmd.args(["-c", "import time; time.sleep(20)"]);
+    let mut pipe = Pipe::start(cmd, Some(1));
+    assert!(pipe.is_some());
+    let start = Instant::now();
+    assert!(Pipe::exchange(&mut pipe, vec![1; 1048576].into()).is_none());
+    assert!(pipe.is_none());
+    assert!((Duration::from_secs(4)..Duration::from_secs(7)).contains(&start.elapsed()));
 }

@@ -8,7 +8,7 @@
 
 | Crate | 职责 |
 |---|---|
-| `crates/protocol` | 连接握手与能力协商（Codec / `YUV444` & `NV12` / 分辨率 / 帧率）、视频帧头、键鼠/释放修饰键/RTT Ping-Pong/PLI 消息、`postcard` + `base64` 紧凑 Ticket（`ra2:...`） |
+| `crates/protocol` | 连接握手与能力协商（Codec / `YUV444` & `NV12` / 分辨率 / 帧率）、视频帧头、键鼠/释放修饰键/RTT Ping-Pong/PLI 消息、`postcard` + `base64` 紧凑 Ticket（`ra3:...`） |
 | `crates/transport` | 基于 `iroh`（QUIC + TLS 1.3 + Ed25519 + NAT 打洞 + 自建中继）；视频按帧使用独立单向流（`open_uni`）并支持在途流上限/超时触发 QUIC `RESET_STREAM` 丢弃旧帧（杜绝 HoL 阻塞）；控制走独立可靠双向流 |
 | `crates/capture` | 统一 `ScreenCapturer` Trait + `SyntheticCapturer`（无头压测/文字清晰度测试图）+ Linux X11（纯 Rust `x11rb`）+ Linux Wayland Portal + PipeWire（可选） + macOS ScreenCaptureKit + Windows WGC |
 | `crates/codec` | 统一 `VideoEncoder` / `VideoDecoder` Trait；默认内建 OpenH264 软编解（零 B 帧、`CameraVideoRealTime`、BT.709 VUI、按需 IDR、动态码率，**无需预装 FFmpeg/nasm 即可开箱编译**）；可选 `hwcodec` FFmpeg 硬件编解码（VideoToolbox / NVENC / VAAPI） |
@@ -50,14 +50,24 @@ cargo run --release -p remote-assist-app -- --headless-loopback-bench --frames 6
   ```
 - **CLI 直接启动主控端（远程协助）**：
   ```bash
-  cargo run --release -p remote-assist-app -- --mode client --relay-url http://127.0.0.1:3340 --ticket ra2:...
+  cargo run --release -p remote-assist-app -- --mode client --relay-url http://127.0.0.1:3340 --ticket ra3:...
   ```
 
 桌面默认使用官方中继，传入 `--no-relay` 可限制为直连。基准默认仅直连，指定 `--relay-url` 时强制经过中继。详见[中继健康检查与 TLS 配置](deploy/iroh-relay/README.md)。
 
-**Ticket 持有者可直接控制该会话。** 只向可信对象共享，通过被控端 Disconnect 撤销。请勿将 Ticket 写入日志或截图，主控端优先在 GUI 粘贴，命令行参数可能出现在历史记录中。
+**每次接入需被控端确认，30 秒超时拒绝。** 只向可信对象共享，通过被控端 Disconnect 撤销。请勿将 Ticket 写入日志或截图，主控端优先在 GUI 粘贴，命令行参数可能出现在历史记录中。
 
-## M2 使用说明
+## M3 接入与打包
+
+参阅[安装、权限和三端联调指南](docs/USER-GUIDE.md)与[M3 验证记录](docs/M3-VALIDATION.md)。两端使用协议 3。核对主控 NodeId，再选择允许控制、仅查看或拒绝。顶部可一键断开或切换权限。控制模式默认双向同步新复制的 UTF-8 文本（每条最多 1 MiB），处理敏感信息前取消勾选。仅查看或任一端关闭时双方暂停。主控工具栏可切换 Cmd ↔ Ctrl，跨 macOS 默认开启，CLI 用 `--swap-cmd-ctrl false` 关闭。`--auto-accept` 仅可配合进程内合成回环基准，桌面连接始终需要确认。
+
+各平台在源码根目录执行对应脚本，产物在 `target/dist`，默认使用本机构建的 release 版本。
+
+- Ubuntu 26 运行 `./packaging/linux/package-deb.sh`，用 apt 安装本地 deb。
+- macOS 14+ 运行 `ADHOC_SIGN=1 ./packaging/macos/package-app.sh`，省略环境变量可跳过临时签名。
+- Windows PowerShell 运行 `./packaging/windows/package-zip.ps1`，解压后启动 remote-assist.exe。
+
+## 画质和性能
 
 - 两端使用相同版本。控制协议及 ALPN 已升级，M1 和旧 M2 构建无法与当前版本互通。顶部状态栏可切换显示器，查看接收帧率、渲染提交帧率、码率、丢帧及覆盖数。
 - OpenH264 默认启用四线程流畅模式。可用 `RA_OPENH264=screen` 切换编码策略，用 `RA_THREADS=2` 调节线程数。无变化时停止发送视频，输入或变化会恢复发送。

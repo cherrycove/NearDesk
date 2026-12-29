@@ -294,6 +294,9 @@ pub struct TransportSession {
 }
 
 impl TransportSession {
+    pub fn connection(&self) -> iroh::endpoint::Connection {
+        self.conn.clone()
+    }
     fn new(
         conn: iroh::endpoint::Connection,
         control_tx: ControlSender,
@@ -471,7 +474,7 @@ mod tests {
             video_tx.flush().await;
             assert_eq!(
                 ctrl_rx.recv().await.expect("release"),
-                ControlMessage::Input(InputEvent::ReleaseAllModifiers)
+                ControlMessage::Input(1, InputEvent::ReleaseAllModifiers)
             );
             (session, host_ep)
         });
@@ -516,7 +519,7 @@ mod tests {
 
         // Also verify input event round-trip
         ctrl_tx
-            .send(&ControlMessage::Input(InputEvent::ReleaseAllModifiers))
+            .send(&ControlMessage::Input(1, InputEvent::ReleaseAllModifiers))
             .await
             .expect("send release");
 
@@ -598,6 +601,54 @@ mod tests {
         host_session.close(b"done");
         host_ep.close().await;
         client_ep.close().await;
+    }
+
+    #[tokio::test]
+    async fn sixteenth_reader_bypasses_fifteen_partial_headers() -> anyhow::Result<()> {
+        let cfg = TransportConfig {
+            relay: RelaySelection::Disabled,
+            max_inflight_video_streams: 1,
+            video_frame_timeout: Duration::from_millis(500),
+        };
+        let host = TransportEndpoint::bind(cfg.clone()).await?;
+        let client = TransportEndpoint::bind(cfg).await?;
+        let ticket = host.create_ticket([2; 16]);
+        tokio::time::timeout(Duration::from_secs(10), async {
+            let dial = async {
+                let mut peer = client.connect_ticket(&ticket).await?;
+                let (mut tx, _rx) = peer.take_control().expect("control");
+                tx.send(&ControlMessage::Ping { seq: 1, sent_us: 0 })
+                    .await?;
+                Ok::<_, super::TransportError>(peer)
+            };
+            let (server, peer) = tokio::try_join!(host.accept_session(), dial)?;
+            let mut sender = server.video_sender();
+            let header = VideoFrameHeader {
+                seq: 0,
+                timestamp_us: 0,
+                width: 1920,
+                height: 1080,
+                pixel_format: PixelFormat::Nv12,
+                codec: CodecKind::H264,
+                is_keyframe: true,
+                payload_len: 0,
+            };
+            let mut rx = peer.video_receiver();
+            let mut stalled = Vec::new();
+            for _ in 0..15 {
+                let mut stream = server.conn.open_uni().await?;
+                stream.write_all(&[0]).await?;
+                stalled.push(stream);
+            }
+            sender.send_frame(&header, &[7; 32]).await?;
+            let frame = tokio::time::timeout(Duration::from_secs(1), rx.recv())
+                .await?
+                .unwrap();
+            assert_eq!(frame.payload, vec![7; 32]);
+            Ok::<_, anyhow::Error>(())
+        })
+        .await??;
+        Ok(())
     }
 
     #[tokio::test]

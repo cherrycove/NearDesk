@@ -10,6 +10,8 @@ name = "remote-assist"
 path = "src/main.rs"
 
 [dependencies]
+arboard = { version = "3.7", default-features = false }
+iroh.workspace = true
 anyhow.workspace = true
 bytemuck = { version = "1", features = ["derive"] }
 clap.workspace = true

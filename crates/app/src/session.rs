@@ -45,6 +45,19 @@ impl std::fmt::Display for ConnectionState {
 #[derive(Debug, Clone)]
 pub struct SessionTelemetry {
     pub state: ConnectionState,
+    pub pending: Option<(u64, String)>,
+    pub control: bool,
+    pub clipboard: bool,
+    pub peer_clipboard: bool,
+    pub mapping: bool,
+    pub host_epoch: u64,
+    client_epoch: u64,
+    decision: Option<Option<bool>>,
+    changed: Arc<tokio::sync::Notify>,
+    stopped: bool,
+    pub local_id: String,
+    #[cfg(test)]
+    pub fake: Arc<Mutex<String>>,
     pub path_kind: ConnectionPathKind,
     pub rtt_ms: Option<f32>,
     pub fps: f32,
@@ -67,6 +80,19 @@ impl Default for SessionTelemetry {
     fn default() -> Self {
         Self {
             state: ConnectionState::Idle,
+            pending: None,
+            control: false,
+            clipboard: true,
+            peer_clipboard: false,
+            mapping: false,
+            host_epoch: 0,
+            client_epoch: 1,
+            decision: None,
+            changed: Default::default(),
+            stopped: false,
+            local_id: String::new(),
+            #[cfg(test)]
+            fake: Default::default(),
             path_kind: ConnectionPathKind::Unknown,
             rtt_ms: None,
             fps: 0.0,
@@ -102,6 +128,7 @@ pub struct HostOptions {
 /// Configuration for launching a Client (controller) session.
 #[derive(Debug, Clone)]
 pub struct ClientOptions {
+    pub mapping: Option<bool>,
     pub ticket: String,
     pub relay: RelaySelection,
 }
@@ -113,7 +140,76 @@ pub struct ActiveSession {
     shutdown_tx: watch::Sender<bool>,
 }
 
+impl SessionTelemetry {
+    pub fn sync_epoch(&self) -> Option<(u64, u64)> {
+        (self.authorized(self.host_epoch) && self.clipboard && self.peer_clipboard)
+            .then_some((self.host_epoch, self.client_epoch))
+    }
+    fn authorized(&self, epoch: u64) -> bool {
+        !self.stopped
+            && self.state == ConnectionState::Connected
+            && self.control
+            && self.host_epoch == epoch
+    }
+    // Check the grant under the same lock as native injection. A revoked
+    // grant cannot be reused even after the host re-enables control.
+    fn inject<I: remote_assist_input::InputInjector>(
+        &self,
+        epoch: u64,
+        backend: &mut SafeInputInjector<I>,
+        ev: &InputEvent,
+    ) -> Result<(), remote_assist_input::InputError> {
+        if self.authorized(epoch) {
+            backend.handle_event(ev)
+        } else {
+            backend.release_all_modifiers()
+        }
+    }
+    fn access(&self) -> ControlMessage {
+        ControlMessage::Access {
+            epoch: self.host_epoch,
+            control: self.control,
+            clipboard: self.clipboard,
+        }
+    }
+}
+
 impl ActiveSession {
+    pub fn answer(&self, id: u64, allow: Option<bool>) {
+        let mut t = self.telemetry.lock();
+        if t.pending.as_ref().is_some_and(|p| p.0 == id) {
+            t.pending = None;
+            t.decision = Some(allow);
+            t.changed.notify_one();
+        }
+    }
+    pub fn set_control(&self, enabled: bool) {
+        let mut t = self.telemetry.lock();
+        if t.ticket.is_some() && t.state == ConnectionState::Connected {
+            t.control = enabled;
+            t.host_epoch = rand::random();
+            t.changed.notify_one();
+        }
+    }
+    pub fn set_clipboard(&self, enabled: bool) {
+        let mut t = self.telemetry.lock();
+        t.clipboard = enabled;
+        if let Some(tx) = &self.control_tx {
+            t.client_epoch += 1;
+            let _ = tx.send(ControlMessage::ClipboardPreference {
+                epoch: t.client_epoch,
+                enabled,
+            });
+        } else {
+            t.host_epoch = rand::random();
+            t.changed.notify_one();
+        }
+    }
+    pub fn set_mapping(&self, enabled: bool) {
+        self.send_input(InputEvent::ReleaseAllModifiers);
+        self.telemetry.lock().mapping = enabled;
+    }
+
     pub fn select_display(&self, id: u32) {
         if let Some(tx) = &self.control_tx {
             let _ = tx.send(ControlMessage::SelectDisplay(id));
@@ -126,7 +222,18 @@ impl ActiveSession {
     /// Queues an [`InputEvent`] to be sent over the reliable control stream (Client mode).
     pub fn send_input(&self, event: InputEvent) {
         if let Some(tx) = &self.control_tx {
-            let _ = tx.send(ControlMessage::Input(event));
+            let t = self.telemetry.lock();
+            if t.authorized(t.host_epoch) {
+                let event = match event {
+                    InputEvent::Key { code, pressed } if t.mapping => InputEvent::Key {
+                        code: remote_assist_input::ModifierTracker::new(true)
+                            .process_key(code, pressed),
+                        pressed,
+                    },
+                    other => other,
+                };
+                let _ = tx.send(ControlMessage::Input(t.host_epoch, event));
+            }
         }
     }
 
@@ -139,6 +246,10 @@ impl ActiveSession {
 
     /// Gracefully disconnects the active session and releases all remote modifiers.
     pub fn disconnect(&self) {
+        let mut t = self.telemetry.lock();
+        t.stopped = true;
+        t.changed.notify_one();
+        drop(t);
         let _ = self.shutdown_tx.send(true);
     }
 
@@ -251,6 +362,9 @@ pub fn start_host_session(
             {
                 let mut t = tel_clone.lock();
                 t.state = ConnectionState::HostingWaiting;
+                t.pending = None;
+                t.control = false;
+                t.peer_clipboard = false;
                 t.fps = 0.0;
                 t.rtt_ms = None;
             }
@@ -265,6 +379,27 @@ pub fn start_host_session(
         control_tx: None,
         shutdown_tx,
     }
+}
+
+async fn await_consent(telemetry: &Mutex<SessionTelemetry>, limit: Duration) -> Option<bool> {
+    let changed = telemetry.lock().changed.clone();
+    tokio::time::timeout(limit, async {
+        loop {
+            {
+                let mut t = telemetry.lock();
+                if t.stopped {
+                    return None;
+                }
+                if let Some(d) = t.decision.take() {
+                    return d;
+                }
+            }
+            changed.notified().await;
+        }
+    })
+    .await
+    .ok()
+    .flatten()
 }
 
 async fn run_host_peer_loop(
@@ -292,6 +427,32 @@ async fn run_host_peer_loop(
         req.session_token == expected_token && req.protocol_version == PROTOCOL_VERSION,
         "invalid ticket or protocol version"
     );
+    let conn = session.connection();
+    let changed = {
+        let mut t = telemetry.lock();
+        t.state = ConnectionState::Connecting;
+        t.pending = Some((
+            rand::random(),
+            conn.remote_id().to_string().chars().take(12).collect(),
+        ));
+        t.decision = None;
+        t.changed.clone()
+    };
+    on_repaint();
+    let decision = tokio::select! {
+        _=shutdown_rx.changed()=>return Ok(()),
+        _=conn.closed()=>return Ok(()),
+        result=await_consent(&telemetry,Duration::from_secs(30))=>result,
+    };
+    let Some(control) = decision else {
+        anyhow::bail!("access denied or timed out")
+    };
+    {
+        let mut t = telemetry.lock();
+        anyhow::ensure!(!t.stopped, "stopped");
+        t.control = control;
+        t.host_epoch = rand::random();
+    }
     let options = opts.clone();
     let (mut capturer, registry) = tokio::task::spawn_blocking(move || {
         let cap: Box<dyn remote_assist_capture::ScreenCapturer> =
@@ -315,6 +476,10 @@ async fn run_host_peer_loop(
         Ok::<_, anyhow::Error>((cap, registry))
     })
     .await??;
+    anyhow::ensure!(
+        !*shutdown_rx.borrow() && conn.close_reason().is_none(),
+        "session ended during setup"
+    );
     let display = capturer.selected_display().clone();
     let mut host_caps = registry.capabilities();
     host_caps.max_fps = opts.target_fps;
@@ -368,6 +533,9 @@ async fn run_host_peer_loop(
     }
     on_repaint();
 
+    let _clipboard = crate::clipboard::start(conn, telemetry.clone(), true);
+    let access = telemetry.lock().access();
+    ctrl_tx.send(&access).await?;
     let items = telemetry.lock().displays.clone();
     ctrl_tx
         .send(&ControlMessage::Displays {
@@ -382,10 +550,10 @@ async fn run_host_peer_loop(
     let input_seen = activity.clone();
     // Synthetic sources never inject or retain remote input.
     let geom = geometry_for(&display);
-    let swap_cmd_ctrl = (negotiated.client_os == remote_assist_protocol::HostOs::MacOs)
-        != cfg!(target_os = "macos");
+    let swap_cmd_ctrl = false; // mapped by the client before transmission
     let portal = capturer.portal_input();
-    let mut injector = if opts.force_synthetic || portal.is_some() {
+    let native = !opts.force_synthetic && portal.is_none();
+    let mut injector = if !native || !control {
         None
     } else {
         Some(SafeInputInjector::new(
@@ -404,6 +572,9 @@ async fn run_host_peer_loop(
     let pli_clone = Arc::clone(&pli_flag);
     let disc_clone = Arc::clone(&peer_disconnected);
     let mut ctrl_task = tokio::task::JoinSet::new();
+    let permissions = telemetry.clone();
+    let refresh = on_repaint.clone();
+    let mut stop_input = shutdown_rx.clone();
     ctrl_task.spawn(async move {
         let mut portal_keys = remote_assist_input::ModifierTracker::new(swap_cmd_ctrl);
         let mut reader = tokio::task::JoinSet::new();
@@ -415,10 +586,46 @@ async fn run_host_peer_loop(
                 }
             }
         });
+        let (write, mut outgoing) = mpsc::channel(16);
+        reader.spawn(async move {
+            while let Some(msg) = outgoing.recv().await {
+                if ctrl_tx.send(&msg).await.is_err() {
+                    break;
+                }
+            }
+        });
         loop {
             let msg = tokio::select! {
+                biased;
+                _ = stop_input.changed() => break,
+                _ = changed.notified() => {
+                    if let Some(inj) = injector.as_mut() {
+                        let _ = inj.release_all_modifiers();
+                    }
+                    let _ = portal_keys.drain_held();
+                    if let Some(p) = &portal {
+                        let tx = p.clone();
+                        let release = tokio::task::spawn_blocking(move || {
+                            tx.send(InputEvent::ReleaseAllModifiers)
+                        });
+                        if !matches!(release.await, Ok(Ok(()))) { break }
+                    }
+                    // A view-only session does not need native accessibility.
+                    if native && injector.is_none() && permissions.lock().control {
+                        match EnigoInjector::new() {
+                            Ok(backend) => injector = Some(SafeInputInjector::new(backend, geom, false)),
+                            Err(e) => {
+                                tracing::warn!("unable to enable remote input: {e}");
+                                permissions.lock().control = false;
+                                refresh();
+                            }
+                        }
+                    }
+                    if write.try_send(permissions.lock().access()).is_err() { break }
+                    continue
+                }
                 Some(update) = reports.recv() => {
-                    if ctrl_tx.send(&update).await.is_err() { break }
+                    if write.try_send(update).is_err() { break }
                     continue
                 }
                 msg = messages.recv() => {
@@ -435,7 +642,15 @@ async fn run_host_peer_loop(
                 ControlMessage::SelectDisplay(id) => {
                     switch.send_replace(id);
                 }
-                ControlMessage::Input(ev) => {
+                ControlMessage::ClipboardPreference { epoch, enabled } => {
+                    let mut t = permissions.lock();
+                    t.peer_clipboard = enabled;
+                    t.client_epoch = epoch;
+                    drop(t);
+                    refresh();
+                }
+                ControlMessage::Input(epoch, ev) => {
+                    if !permissions.lock().authorized(epoch) { continue; }
                     input_seen.store(true, Ordering::Release);
                     let (id, geom) = *geom_rx.borrow();
                     if matches!(ev, InputEvent::MouseMove{display_id,..} if display_id!=id) {
@@ -471,7 +686,7 @@ async fn run_host_peer_loop(
                     }
                     if let Some(inj) = injector.as_mut() {
                         inj.set_geometry(geom);
-                        if let Err(e) = inj.handle_event(&ev) {
+                        if let Err(e) = permissions.lock().inject(epoch, inj, &ev) {
                             tracing::debug!("input inject error: {e}");
                         }
                     }
@@ -480,9 +695,7 @@ async fn run_host_peer_loop(
                     pli_clone.store(true, Ordering::Release);
                 }
                 ControlMessage::Ping { seq, sent_us } => {
-                    if ctrl_tx
-                        .send(&ControlMessage::Pong { seq, sent_us })
-                        .await
+                    if write.try_send(ControlMessage::Pong { seq, sent_us })
                         .is_err()
                     {
                         break;
@@ -496,6 +709,10 @@ async fn run_host_peer_loop(
             }
         }
         // Always release modifiers when control channel ends!
+        if let Some(p) = portal {
+            let _ = p.try_send(InputEvent::ReleaseAllModifiers);
+        }
+        permissions.lock().control = false;
         drop(injector);
         disc_clone.store(true, Ordering::Release);
     });
@@ -652,8 +869,9 @@ async fn run_host_peer_loop(
             let vstats = video_tx.stats();
             if let Some(bps) = abr.sample(&cstats, vstats.frames_dropped_stale) {
                 enc_cfg.bitrate_bps = bps;
+                // Both encoders emit an IDR on the next frame after a rate
+                // change. Control-only RTT jitter must not wake an idle screen.
                 bitrate = Some(bps);
-                pli_flag.store(true, Ordering::Release);
             }
             if fps_frames > 0 {
                 let _ = updates.try_send(ControlMessage::VideoStats {
@@ -703,6 +921,7 @@ pub fn start_client_session(
     let (shutdown_tx, mut shutdown_rx) = watch::channel(false);
 
     let recovery_tx = control_tx.clone();
+    let preferences = control_tx.clone();
     let tel_clone = Arc::clone(&telemetry);
     let client_loop = async move {
         let ticket = match ConnectionTicket::decode_string(&opts.ticket) {
@@ -761,6 +980,13 @@ pub fn start_client_session(
             return;
         };
 
+        tel_clone.lock().local_id = iroh::EndpointId::from_bytes(&endpoint.endpoint_id_bytes())
+            .expect("local identity")
+            .to_string()
+            .chars()
+            .take(12)
+            .collect();
+        on_repaint();
         // Perform handshake
         let req = HandshakeRequest {
             protocol_version: PROTOCOL_VERSION,
@@ -823,6 +1049,14 @@ pub fn start_client_session(
         {
             let mut t = tel_clone.lock();
             t.state = ConnectionState::Connected;
+            t.mapping = opts.mapping.unwrap_or(
+                (params.host_os == remote_assist_protocol::HostOs::MacOs)
+                    != cfg!(target_os = "macos"),
+            );
+            let _ = preferences.send(ControlMessage::ClipboardPreference {
+                epoch: t.client_epoch,
+                enabled: t.clipboard,
+            });
             if let Some(neg) = &resp.negotiated {
                 t.width = neg.width;
                 t.height = neg.height;
@@ -832,6 +1066,7 @@ pub fn start_client_session(
         }
         on_repaint();
 
+        let _clipboard = crate::clipboard::start(session.connection(), tel_clone.clone(), false);
         // Host starts with an IDR. A second initial PLI would restart the encoder.
         let stats_handle = session.stats_handle();
         let mut video_rx = session.video_receiver();
@@ -845,7 +1080,6 @@ pub fn start_client_session(
             loop {
                 tokio::select! {
                     _ = shut_ctrl.changed() => {
-                        let _ = ctrl_send.send(&ControlMessage::Input(InputEvent::ReleaseAllModifiers)).await;
                         let _ = ctrl_send.finish_and_wait().await;
                         break;
                     }
@@ -873,6 +1107,18 @@ pub fn start_client_session(
         let recv_ctrl_task = tokio::spawn(async move {
             while let Ok(msg) = ctrl_recv.recv().await {
                 match msg {
+                    ControlMessage::Access {
+                        epoch,
+                        control,
+                        clipboard,
+                    } => {
+                        let mut t = tel_pong.lock();
+                        t.host_epoch = epoch;
+                        t.control = control;
+                        t.peer_clipboard = clipboard;
+                        drop(t);
+                        repaint();
+                    }
                     ControlMessage::Displays { items, selected } => {
                         let mut t = tel_pong.lock();
                         t.displays = items;
@@ -894,6 +1140,8 @@ pub fn start_client_session(
                     _ => {}
                 }
             }
+            tel_pong.lock().control = false;
+            repaint();
         });
 
         // Video decode loop -> LatestFrameSlot (bounded len = 1, overwrite on new frame)
@@ -1169,6 +1417,113 @@ mod tests {
     use super::*;
 
     #[test]
+    fn revoked_epoch_drops_keys_and_pointer_and_releases() {
+        use remote_assist_input::{MockInjector, RecordedAction};
+        use remote_assist_protocol::PhysicalKey::ControlLeft;
+        let mut backend = SafeInputInjector::new(
+            MockInjector::default(),
+            DisplayGeometry::new(0, 0, 100, 100),
+            false,
+        );
+        let mut t = SessionTelemetry {
+            state: ConnectionState::Connected,
+            control: true,
+            ..Default::default()
+        };
+        let key = InputEvent::Key {
+            code: ControlLeft,
+            pressed: true,
+        };
+        t.inject(0, &mut backend, &key).unwrap();
+        t.control = false;
+        t.inject(
+            0,
+            &mut backend,
+            &InputEvent::MouseMove {
+                x: 0.2,
+                y: 0.3,
+                display_id: 0,
+            },
+        )
+        .unwrap();
+        t.control = true;
+        t.host_epoch = 1;
+        t.inject(0, &mut backend, &key).unwrap();
+        assert_eq!(
+            backend.backend().actions(),
+            &[
+                RecordedAction::Key(ControlLeft, true),
+                RecordedAction::Key(ControlLeft, false)
+            ]
+        );
+    }
+
+    #[tokio::test]
+    async fn decisions_and_mapping_order() {
+        use remote_assist_protocol::PhysicalKey;
+        let (tx, mut rx) = mpsc::unbounded_channel();
+        let active = ActiveSession {
+            telemetry: Default::default(),
+            control_tx: Some(tx),
+            shutdown_tx: watch::channel(false).0,
+        };
+        for answer in [Some(true), Some(false), None] {
+            active.telemetry.lock().pending = Some((5, "peer".into()));
+            active.answer(4, Some(true));
+            assert!(active.snapshot().pending.is_some());
+            active.answer(5, answer);
+            assert_eq!(
+                await_consent(&active.telemetry, Duration::from_millis(10)).await,
+                answer
+            );
+        }
+        assert_eq!(
+            await_consent(&active.telemetry, Duration::from_millis(5)).await,
+            None
+        );
+        let key = InputEvent::Key {
+            code: PhysicalKey::ControlLeft,
+            pressed: true,
+        };
+        active.send_input(key.clone());
+        assert!(rx.try_recv().is_err());
+        {
+            let mut t = active.telemetry.lock();
+            t.state = ConnectionState::Connected;
+            t.control = true;
+        }
+        active.send_input(key.clone());
+        active.set_mapping(true);
+        active.send_input(key.clone());
+        for expected in [
+            key,
+            InputEvent::ReleaseAllModifiers,
+            InputEvent::Key {
+                code: PhysicalKey::MetaLeft,
+                pressed: true,
+            },
+        ] {
+            assert_eq!(rx.try_recv().unwrap(), ControlMessage::Input(0, expected));
+        }
+        let mut remote = crate::input_map::RemoteInput::default();
+        let mut input = eframe::egui::InputState::default();
+        input.focused = true;
+        remote.forward(&input, eframe::egui::Rect::NOTHING, &active);
+        input.focused = false;
+        remote.forward(&input, eframe::egui::Rect::NOTHING, &active);
+        let mut last = None;
+        while let Ok(msg) = rx.try_recv() {
+            last = Some(msg);
+        }
+        assert_eq!(
+            last,
+            Some(ControlMessage::Input(0, InputEvent::ReleaseAllModifiers))
+        );
+        active.disconnect();
+        assert!(!active.snapshot().authorized(0));
+    }
+
+    #[test]
     fn encoder_failure_retries_same_capture_as_software_idr() -> anyhow::Result<()> {
         use remote_assist_capture::{ScreenCapturer, SyntheticCapturer};
         let mut frame = SyntheticCapturer::new(320, 180).capture_frame()?;
@@ -1207,7 +1562,7 @@ mod tests {
             },
             Arc::new(|| {}),
         );
-        tokio::time::timeout(Duration::from_secs(15), async {
+        tokio::time::timeout(Duration::from_secs(30), async {
             let ticket = loop {
                 if let Some(t) = host.snapshot().ticket {
                     break t;
@@ -1218,6 +1573,7 @@ mod tests {
             let client = start_client_session(
                 &rt,
                 ClientOptions {
+                    mapping: None,
                     ticket,
                     relay: RelaySelection::Disabled,
                 },
@@ -1226,12 +1582,24 @@ mod tests {
             );
 
             while slot.generation() == 0 {
+                if let Some((id, _)) = host.snapshot().pending {
+                    host.answer(id, Some(false));
+                }
                 tokio::time::sleep(Duration::from_millis(10)).await;
             }
+            // Allow initial path discovery and MTU probes to settle before
+            // taking the idle sample. The counter includes all QUIC traffic.
             tokio::time::sleep(Duration::from_secs(2)).await;
+            let initial = host.snapshot().sent_bytes;
+            let frames = slot.generation();
+            tokio::time::sleep(Duration::from_secs(3)).await;
+            eprintln!(
+                "initial QUIC (2–5 s) {} bit/s",
+                (host.snapshot().sent_bytes - initial) * 8 / 3
+            );
+            tokio::time::sleep(Duration::from_secs(1)).await;
             let before = host.snapshot().sent_bytes;
             assert!(before > 0);
-            let frames = slot.generation();
             tokio::time::sleep(Duration::from_secs(3)).await;
             let bits_per_sec = (host.snapshot().sent_bytes - before) * 8 / 3;
             eprintln!(
@@ -1240,6 +1608,26 @@ mod tests {
             );
             assert!(bits_per_sec < 100_000);
             assert_eq!(slot.generation(), frames);
+            // Bypass the client's UI guard. Even a current epoch must not
+            // wake the host while the grant only permits viewing.
+            client
+                .control_tx
+                .as_ref()
+                .unwrap()
+                .send(ControlMessage::Input(
+                    host.snapshot().host_epoch,
+                    InputEvent::MouseMove {
+                        x: 0.5,
+                        y: 0.5,
+                        display_id: 0,
+                    },
+                ))?;
+            tokio::time::sleep(Duration::from_millis(250)).await;
+            assert_eq!(slot.generation(), frames);
+            host.set_control(true);
+            while !client.snapshot().control {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
             client.send_input(InputEvent::MouseMove {
                 x: 0.5,
                 y: 0.5,
@@ -1281,12 +1669,21 @@ mod tests {
             let client = start_client_session(
                 &rt,
                 ClientOptions {
+                    mapping: None,
                     ticket,
                     relay: RelaySelection::Disabled,
                 },
                 slot.clone(),
                 Arc::new(|| {}),
             );
+            while host.snapshot().pending.is_none() {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+            assert_eq!(slot.generation(), 0);
+            let (id, node) = host.snapshot().pending.unwrap();
+            assert_eq!(node.len(), 12);
+            assert_eq!(client.snapshot().local_id, node);
+            host.answer(id, Some(false));
             while slot.generation() < 2 || client.snapshot().rtt_ms.is_none() {
                 if let ConnectionState::Error(err) = client.snapshot().state {
                     anyhow::bail!("{err}")
@@ -1317,6 +1714,45 @@ mod tests {
             {
                 tokio::time::sleep(Duration::from_millis(10)).await;
             }
+            assert!(!client.snapshot().control);
+            let left = host.snapshot().fake;
+            let right = client.snapshot().fake;
+            *left.lock() = "private".into();
+            host.set_control(true);
+            while client.snapshot().sync_epoch().is_none() {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+            tokio::time::sleep(Duration::from_millis(600)).await;
+            assert!(right.lock().is_empty());
+            *left.lock() = "你好".into();
+            while *right.lock() != "你好" {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+            *right.lock() = "🙂".into();
+            while *left.lock() != "🙂" {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+            client.set_clipboard(false);
+            while host.snapshot().sync_epoch().is_some() {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+            *left.lock() = "private again".into();
+            tokio::time::sleep(Duration::from_millis(500)).await;
+            assert_eq!(*right.lock(), "🙂");
+            host.set_clipboard(false);
+            host.set_control(true);
+            while !client.snapshot().control {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+            assert!(client.snapshot().sync_epoch().is_none());
+            let old = client.snapshot().host_epoch;
+            host.set_control(false);
+            assert!(!host.snapshot().authorized(old));
+            while client.snapshot().control {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+            host.set_control(true);
+            assert!(!host.snapshot().authorized(old));
             client.send_input(InputEvent::Key {
                 code: remote_assist_protocol::PhysicalKey::ControlLeft,
                 pressed: true,

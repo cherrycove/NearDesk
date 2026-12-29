@@ -1,0 +1,25 @@
+# Remote Assist 使用指南
+
+两端使用相同的 M3 构建。协议 3 使用 `ra3:` 连接码，旧版需升级后重新生成。首次联调建议先用被控端的 Test pattern 测试画面。它禁用键鼠注入，仍应关闭不需要的剪贴板同步。
+
+## 安装和授权
+
+- **Ubuntu 26** 在 deb 所在目录执行 `sudo apt install ./remote-assist_0.1.0_amd64.deb`（其他架构替换文件名），再从应用菜单或终端运行 `remote-assist`。X11 需可访问的 DISPLAY、XTEST 和可用图形驱动。Wayland 需桌面对应的 xdg-desktop-portal 后端、PipeWire、python3-dbus、python3-gi、gir1.2-gstreamer-1.0、gstreamer1.0-pipewire 和 gstreamer1.0-plugins-base。接受连接后还要在系统对话框选择屏幕并授权。仅授权录屏时无法控制，取消或撤销将中止采集。只支持 EIS 的合成器可能无法注入。用 `systemctl --user status xdg-desktop-portal pipewire`、`gst-inspect-1.0 pipewiresrc` 排查。
+- **macOS 14 及以上** 将 RemoteAssist.app 拖到「应用程序」。在「系统设置 → 隐私与安全性」为应用允许「屏幕与系统音频录制」和「辅助功能」，退出应用后重新打开。Sequoia 及更新版本如提示再次授权，按需确认。重打包或签名变更后检查系统权限列表，必要时移除旧条目并重新添加。临时签名仅用于本地测试，未经公证，遇到系统拦截请核实来源和签名。可从终端启动 Contents/MacOS/remote-assist 传参。
+- **Windows** 将 RemoteAssist-windows.zip 解压到独立目录，运行 remote-assist.exe，按需允许受信网络上的防火墙访问。检查系统截图权限、显卡驱动和 WGC 支持。普通权限进程无法控制更高权限窗口或 UAC 安全桌面。仅使用来源可信的构建。
+
+## 从连接到结束
+
+1. 被控端选择 Share screen，将 Copy Ticket 复制的完整连接码通过可信渠道单独给协助者。连接码包含访问凭据与地址，避免放入截图、日志和 shell 历史。主控端在 Control another screen 粘贴，再点击 Connect。
+2. 被控端核对来电弹窗中的 12 位 NodeId 与主控 HUD 的 My NodeId，可用另一可信通道口头核对。该标识来自认证连接，只代表本次端点。无法确认就选 Reject。30 秒未响应自动拒绝。拒绝后可重新请求，关闭分享可撤销连接码。
+3. View only 允许看画面，禁用远端键鼠与剪贴板。Allow control 允许操作，双方默认同步新复制的文本。被控端可随时在顶部切换权限，两端均显示当前模式。Disconnect 一键退出，主控退出后被控端可继续等待，结束协助请在被控端也断开。
+4. 两端任意一方取消 Sync new text 即暂停双向同步。每次启用后约 250 ms 建立基线，之后只同步新变化，单条 UTF-8 不超过 1 MiB，空文本、含 NUL 的文本、图片和文件不传。连续复制只保留最近变化。复制密码或令牌前先关闭，两端已收到的内容不会自动清除。Wayland 使用 wl-clipboard，需合成器允许剪贴板访问。无可用后端或无图形会话时跳过同步。Clipboard allowed 表示双方允许，不能保证系统授权成功。
+5. 主控 Cmd ↔ Ctrl 在 macOS 和其他系统互连时默认开启，同类默认关闭。可在工具栏切换，或使用 `--swap-cmd-ctrl true` 或 `false`。切换或失焦会释放修饰键。系统全局组合键可能被本机截获，原生 Wayland 无独立 Super 状态。切换时松开按键再重试。
+
+## 中继、画质和排障
+
+默认使用公共中继，`--no-relay` 只尝试直连。源码根目录执行 `./deploy/iroh-relay/start-local-relay.sh dev`，检查 `curl -f http://127.0.0.1:3340/healthz`。本机两端填 `http://127.0.0.1:3340`，跨机器改为双方可达的局域网地址，检查防火墙、端口和路由。开发 HTTP 仅用于可信测试网络，公网部署请配置 HTTPS 和有效证书。用 `remote-assist --headless-loopback-bench --relay-url http://127.0.0.1:3340 --frames 60` 验证中继。桌面 HUD 显示 P2P 或 Relay、RTT、码率和丢帧。连接失败先检查版本、连接码是否完整和被控端是否仍在等待。
+
+被控端可从 `remote-assist --mode host --fps 30 --bitrate-kbps 4000` 起步，网络充裕时尝试 60 fps。画面静止时会停发。主控可点显示器切屏，画面损坏时点 Request Keyframe。硬编构建需要 PATH 中可用的 ffmpeg、ffprobe，优先协商 HEVC 或 H.264 的 4:4:4，随后尝试 NV12，失败回退 OpenH264。hwcodec 的 PLI 和调码重启 FFmpeg 在 M2 测试环境约需 155–185 ms，避免连续请求。用 `RA_HW=off` 对比软编，Windows PowerShell 中用 `$env:RA_HW='off'`。Ubuntu 可装 vainfo、FFmpeg 和匹配 VAAPI 驱动，检查 render 节点权限，必要时用 `RA_DRI=/dev/dri/renderD129` 指定设备。macOS 查 VideoToolbox，Windows 查 NVENC/CUDA，可运行 `ffmpeg -encoders` 和 `ffmpeg -hwaccels`。
+
+三端联调时轮换被控端，先做本机合成画面，再做局域网直连和中继。分别检查 macOS Retina 坐标、Windows 副屏负偏移和 Ubuntu Portal 撤权。每轮先拒绝一次，再仅查看，确认无输入后开放控制，双向复制测试文本，按住 Ctrl 降权并核对没有粘键。
