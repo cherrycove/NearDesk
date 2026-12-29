@@ -1,4 +1,5 @@
 mod bench;
+mod flow;
 mod input_map;
 mod latest_frame;
 mod render;
@@ -33,6 +34,9 @@ struct Options {
     /// Use a test pattern and mock input on the host
     #[arg(long)]
     synthetic: bool,
+    /// Freeze the synthetic desktop after frame zero for VFR measurements.
+    #[arg(long, requires = "synthetic")]
+    static_pattern: bool,
     #[arg(long)]
     headless_loopback_bench: bool,
     #[arg(long,default_value_t=60,value_parser=clap::value_parser!(u32).range(5..=100000))]
@@ -41,7 +45,7 @@ struct Options {
     width: u32,
     #[arg(long,default_value_t=720,value_parser=clap::value_parser!(u32).range(64..=2160))]
     height: u32,
-    #[arg(long,default_value_t=30,value_parser=clap::value_parser!(u16).range(1..=60))]
+    #[arg(long,default_value_t=60,value_parser=clap::value_parser!(u16).range(1..=60))]
     fps: u16,
     #[arg(long,default_value_t=4000,value_parser=clap::value_parser!(u32).range(250..=50000))]
     bitrate_kbps: u32,
@@ -64,7 +68,8 @@ fn main() -> anyhow::Result<()> {
             relay_url: opts.relay_url,
         }))?;
         println!(
-            "{} RTT {} ms | decoded {}/{} | {} bytes | stale {} | {:.2} FPS\ncapture+encode p50/p95 {:.2}/{:.2} ms | decode p50 {:.2} ms | E2E p50/p95/max {:.2}/{:.2}/{:.2} ms",
+            "pure encode p50 {:.2} ms\n{} RTT {} ms | decoded {}/{} | {} bytes | stale {} | {:.2} FPS\ncapture+encode p50/p95 {:.2}/{:.2} ms | decode p50 {:.2} ms | E2E p50/p95/max {:.2}/{:.2}/{:.2} ms",
+            b.pure_encode_p50_ms,
             b.path_label,
             b.quic_rtt_ms
                 .map_or_else(|| "n/a".to_string(), |v| format!("{v:.2}")),
@@ -102,6 +107,7 @@ fn main() -> anyhow::Result<()> {
                 session: None,
                 latest: Default::default(),
                 video: None,
+                render: Default::default(),
                 input: Default::default(),
             };
             if let Some(mode) = app.opts.mode
@@ -121,7 +127,26 @@ struct Desktop {
     session: Option<ActiveSession>,
     latest: LatestFrameSlot,
     video: Option<render::Video>,
+    render: RenderStats,
     input: input_map::RemoteInput,
+}
+
+#[derive(Default)]
+struct RenderStats {
+    start: Option<std::time::Instant>,
+    count: u32,
+    fps: f32,
+    ms: f32,
+}
+impl RenderStats {
+    fn tick(&mut self) {
+        let start = self.start.get_or_insert_with(std::time::Instant::now);
+        if start.elapsed().as_millis() >= 500 {
+            self.fps = self.count as f32 / start.elapsed().as_secs_f32();
+            *self.start.as_mut().unwrap() = std::time::Instant::now();
+            self.count = 0;
+        }
+    }
 }
 
 impl Desktop {
@@ -141,6 +166,7 @@ impl Desktop {
         } else {
             RelaySelection::DefaultPublic
         };
+        self.render = Default::default();
         self.latest = LatestFrameSlot::new();
         self.session = Some(match mode {
             Mode::Host => session::start_host_session(
@@ -148,6 +174,7 @@ impl Desktop {
                 HostOptions {
                     relay,
                     force_synthetic: o.synthetic,
+                    static_pattern: o.static_pattern,
                     synthetic_width: o.width,
                     synthetic_height: o.height,
                     target_fps: o.fps,
@@ -201,16 +228,19 @@ impl eframe::App for Desktop {
                 let exit = ui.button("Disconnect").clicked();
                 ui.strong(t.state.to_string());
                 if t.state == session::ConnectionState::Connected {
-                    ui.label(format!(
-                        "{}   {:.1} ms   {:.1} FPS   {} x {}   {:?}   dropped {}",
-                        t.path_kind,
-                        t.rtt_ms.unwrap_or_default(),
-                        t.fps,
-                        t.width,
-                        t.height,
-                        t.pixel_format,
-                        t.dropped_stale_frames + self.latest.overwritten_count()
-                    ));
+                    self.render.tick();
+let rtt=t.rtt_ms.map_or_else(||"n/a".into(),|x|format!("{x:.1} ms"));
+ui.label(format!("{}  RTT {}  {} {:.1} fps  {:.0} kbps  {}×{} {} {}  enc {:.1} ms  stale {}",
+t.path_kind,rtt,if t.ticket.is_some(){"TX"}else{"RX"},t.fps,t.kbps,t.width,t.height,t.codec,t.pixel_format,t.encode_ms,t.dropped_stale_frames));
+if t.ticket.is_none(){
+ui.label(format!("dec {:.1} ms  render {:.1} fps  upload+submit {:.2} ms  skipped {}  overwritten {}",t.decode_ms,self.render.fps,self.render.ms,t.skipped,self.latest.overwritten_count()));
+}
+for (id,label) in &t.displays{
+if ui.selectable_label(t.selected==*id,label).clicked() && t.ticket.is_none() && *id!=t.selected{
+active.send_input(remote_assist_protocol::InputEvent::ReleaseAllModifiers);
+active.select_display(*id);
+}
+}
                     if t.ticket.is_none() && ui.button("Request Keyframe").clicked() {
                         active.request_keyframe(KeyframeReason::Manual);
                     }
@@ -233,11 +263,18 @@ impl eframe::App for Desktop {
             }
             ui.monospace(ticket);
         } else if let Some(state) = frame.wgpu_render_state() {
+            let now = std::time::Instant::now();
+            let mut fresh = false;
             if let Some((_, f)) = self.latest.take_latest() {
+                fresh = true;
                 render::Video::upload(&mut self.video, state, &f);
             }
             if let Some(video) = &self.video {
                 let rect = video.paint(ui);
+                if fresh {
+                    self.render.count += 1;
+                    self.render.ms = now.elapsed().as_secs_f32() * 1000.;
+                }
                 ui.ctx().input(|i| self.input.forward(i, rect, active));
             }
         }

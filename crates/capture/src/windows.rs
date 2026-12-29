@@ -18,7 +18,7 @@ use crate::{CaptureError, CapturedFrame, DisplayInfo, ScreenCapturer, quick_fram
 struct LatestWgcFrame {
     width: u32,
     height: u32,
-    data: Vec<u8>,
+    data: Arc<Vec<u8>>,
     seq: u64,
 }
 
@@ -54,7 +54,7 @@ impl GraphicsCaptureApiHandler for WgcHandler {
             *slot = Some(LatestWgcFrame {
                 width,
                 height,
-                data: packed.to_vec(),
+                data: packed.to_vec().into(),
                 seq: self.seq,
             });
         }
@@ -65,6 +65,7 @@ impl GraphicsCaptureApiHandler for WgcHandler {
 /// Windows Graphics Capture (WGC) screen capturer.
 pub struct WindowsScreenCapturer {
     displays: Vec<DisplayInfo>,
+    monitors: Vec<Monitor>,
     selected_idx: usize,
     latest: Arc<Mutex<Option<LatestWgcFrame>>>,
     control: Option<CaptureControl<WgcHandler, Box<dyn std::error::Error + Send + Sync>>>,
@@ -85,6 +86,7 @@ impl WindowsScreenCapturer {
             .map_err(|e| CaptureError::Backend(format!("Monitor::primary failed: {e}")))?;
         let mut displays = Vec::with_capacity(monitors.len());
         for (idx, m) in monitors.iter().enumerate() {
+            let (x, y) = origin(m)?;
             let w = m.width().unwrap_or(1920);
             let h = m.height().unwrap_or(1080);
             displays.push(DisplayInfo {
@@ -92,34 +94,21 @@ impl WindowsScreenCapturer {
                 name: format!("Windows Monitor {idx} ({w}x{h})"),
                 width: w,
                 height: h,
-                x: 0,
-                y: 0,
+                x,
+                y,
                 scale_factor: 1.0,
                 is_primary: *m == primary,
             });
         }
 
-        let latest = Arc::new(Mutex::new(None));
-        let settings = Settings::new(
-            primary,
-            CursorCaptureSettings::WithCursor,
-            DrawBorderSettings::WithoutBorder,
-            SecondaryWindowSettings::Default,
-            MinimumUpdateIntervalSettings::Default,
-            DirtyRegionSettings::Default,
-            ColorFormat::Bgra8,
-            Arc::clone(&latest),
-        );
-
-        let control = WgcHandler::start_free_threaded(settings)
-            .map_err(|e| CaptureError::Backend(format!("WGC start failed: {e}")))?;
-
+        let (control, latest) = start(primary)?;
         Ok(Self {
             displays,
             selected_idx: monitors
                 .iter()
                 .position(|m| *m == primary)
                 .ok_or(CaptureError::NoDisplays)?,
+            monitors,
             latest,
             control: Some(control),
             last_seq: 0,
@@ -153,9 +142,14 @@ impl ScreenCapturer for WindowsScreenCapturer {
             .position(|d| d.id == display_id)
             .ok_or(CaptureError::DisplayNotFound(display_id))?;
         if idx != self.selected_idx {
-            return Err(CaptureError::Backend(
-                "WGC monitor switching requires restarting capture".into(),
-            ));
+            let (control, latest) = start(self.monitors[idx])?;
+            if let Some(old) = self.control.replace(control) {
+                let _ = old.stop();
+            }
+            self.latest = latest;
+            self.selected_idx = idx;
+            self.last_hash = None;
+            self.last_seq = 0;
         }
         Ok(())
     }
@@ -165,8 +159,12 @@ impl ScreenCapturer for WindowsScreenCapturer {
         loop {
             if let Ok(guard) = self.latest.lock() {
                 if let Some(ref f) = *guard {
-                    let hash = quick_frame_hash(&f.data);
-                    let changed = f.seq != self.last_seq || self.last_hash != Some(hash);
+                    let hash = if self.last_seq == f.seq {
+                        self.last_hash.unwrap_or_default()
+                    } else {
+                        quick_frame_hash(&f.data)
+                    };
+                    let changed = self.last_hash != Some(hash);
                     self.last_seq = f.seq;
                     self.last_hash = Some(hash);
                     let timestamp_us =
@@ -190,4 +188,54 @@ impl ScreenCapturer for WindowsScreenCapturer {
             std::thread::sleep(Duration::from_millis(5));
         }
     }
+}
+
+type Running = (
+    CaptureControl<WgcHandler, Box<dyn std::error::Error + Send + Sync>>,
+    Arc<Mutex<Option<LatestWgcFrame>>>,
+);
+fn start(primary: Monitor) -> Result<Running, CaptureError> {
+    let latest = Arc::new(Mutex::new(None));
+    let settings = Settings::new(
+        primary,
+        CursorCaptureSettings::WithCursor,
+        DrawBorderSettings::WithoutBorder,
+        SecondaryWindowSettings::Default,
+        MinimumUpdateIntervalSettings::Default,
+        DirtyRegionSettings::Default,
+        ColorFormat::Bgra8,
+        Arc::clone(&latest),
+    );
+
+    let control = WgcHandler::start_free_threaded(settings)
+        .map_err(|e| CaptureError::Backend(format!("WGC start failed: {e}")))?;
+
+    Ok((control, latest))
+}
+
+fn origin(m: &Monitor) -> Result<(i32, i32), CaptureError> {
+    #[repr(C)]
+    struct Info {
+        size: u32,
+        monitor: [i32; 4],
+        work: [i32; 4],
+        flags: u32,
+    }
+    #[link(name = "user32")]
+    unsafe extern "system" {
+        fn GetMonitorInfoW(handle: *mut std::ffi::c_void, info: *mut Info) -> i32;
+    }
+    let mut info = Info {
+        size: std::mem::size_of::<Info>() as u32,
+        monitor: [0; 4],
+        work: [0; 4],
+        flags: 0,
+    };
+    // SAFETY: enumerated HMONITOR and writable MONITORINFO with the Win32 ABI.
+    if unsafe { GetMonitorInfoW(m.as_raw_hmonitor(), &mut info) } == 0 {
+        return Err(CaptureError::Backend(
+            std::io::Error::last_os_error().to_string(),
+        ));
+    }
+    Ok((info.monitor[0], info.monitor[1]))
 }

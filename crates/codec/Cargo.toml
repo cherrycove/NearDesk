@@ -7,7 +7,7 @@ license.workspace = true
 
 [features]
 default = []
-# Reserved for M2 hardware-accelerated backends (VideoToolbox / NVENC / VAAPI)
+# Runtime FFmpeg hardware-accelerated backends (VideoToolbox / NVENC / VAAPI)
 hwcodec = []
 
 [dependencies]

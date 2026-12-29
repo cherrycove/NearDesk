@@ -1,9 +1,9 @@
 //! Low-latency video encoding and decoding abstraction for `remote-assist`.
 //!
 //! - Default out-of-the-box backend: Cisco OpenH264 compiled from source via `openh264` crate
-//!   (zero B-frames, `ScreenContentRealTime`, BT.709 VUI, on-demand IDR keyframes, dynamic bitrate).
+//!   (zero B-frames, `CameraVideoRealTime`, BT.709 VUI, on-demand IDR keyframes, dynamic bitrate).
 //! - Planar GPU-ready decoded output (`NV12` / `YUV444`) so `wgpu` renders directly via WGSL shader.
-//! - Reserved `hwcodec` abstraction for M2 hardware acceleration (VideoToolbox / NVENC / VAAPI).
+//! - Optional `hwcodec` system FFmpeg hardware acceleration (VideoToolbox / NVENC / VAAPI).
 
 use remote_assist_capture::CapturedFrame;
 use remote_assist_protocol::{CodecKind, ColorSpace, PixelFormat};

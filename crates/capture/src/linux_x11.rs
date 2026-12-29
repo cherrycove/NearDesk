@@ -151,7 +151,7 @@ impl ScreenCapturer for X11Capturer {
             pixel_format: PixelFormat::Bgra,
             timestamp_us,
             changed,
-            data,
+            data: data.into(),
         })
     }
 }

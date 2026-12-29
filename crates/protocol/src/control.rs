@@ -135,11 +135,30 @@ pub enum KeyframeReason {
 /// Messages carried on the reliable bidirectional control QUIC stream.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub enum ControlMessage {
+    Displays {
+        items: Vec<(u32, String)>,
+        selected: u32,
+    },
+    SelectDisplay(u32),
+    VideoStats {
+        encode_ms: f32,
+        dropped: u64,
+    },
     HandshakeReq(HandshakeRequest),
     HandshakeResp(HandshakeResponse),
     Input(InputEvent),
-    RequestKeyframe { reason: KeyframeReason },
-    Ping { seq: u64, sent_us: u64 },
-    Pong { seq: u64, sent_us: u64 },
-    Disconnect { reason: String },
+    RequestKeyframe {
+        reason: KeyframeReason,
+    },
+    Ping {
+        seq: u64,
+        sent_us: u64,
+    },
+    Pong {
+        seq: u64,
+        sent_us: u64,
+    },
+    Disconnect {
+        reason: String,
+    },
 }

@@ -29,6 +29,7 @@ pub struct BenchReport {
     pub frames_decoded: u32,
     pub total_bytes: u64,
     pub avg_fps: f64,
+    pub pure_encode_p50_ms: f64,
     pub encode_p50_ms: f64,
     pub encode_p95_ms: f64,
     pub e2e_p50_ms: f64,
@@ -83,6 +84,7 @@ pub async fn run_headless_loopback_bench(opts: BenchOptions) -> Result<BenchRepo
         let mut encoder = OpenH264Encoder::new(enc_cfg)?;
         let mut video_tx = session.video_sender();
 
+        let mut pure = Vec::new();
         let mut encode_ms_samples = Vec::with_capacity(frames as usize);
         let mut total_bytes = 0u64;
 
@@ -102,6 +104,7 @@ pub async fn run_headless_loopback_bench(opts: BenchOptions) -> Result<BenchRepo
             capturer = cap;
             encoder = codec;
             let Some(enc) = enc else { continue };
+            pure.push(encoder.last_encode.as_secs_f64() * 1000.);
             encode_ms_samples.push(cap_t0.elapsed().as_secs_f64() * 1000.0);
 
             total_bytes += enc.data.len() as u64;
@@ -126,6 +129,7 @@ pub async fn run_headless_loopback_bench(opts: BenchOptions) -> Result<BenchRepo
         session.close(b"bench done");
         host_ep.close().await;
         Ok::<_, anyhow::Error>((
+            percentile(&pure, 50.0),
             encode_ms_samples,
             total_bytes,
             send_stats.frames_dropped_stale,
@@ -181,13 +185,15 @@ pub async fn run_headless_loopback_bench(opts: BenchOptions) -> Result<BenchRepo
     client_session.close(b"bench done");
     client_ep.close().await;
 
-    let (encode_ms_samples, total_bytes, transport_dropped_stale) = host_handle.await??;
+    let (pure_encode_p50_ms, encode_ms_samples, total_bytes, transport_dropped_stale) =
+        host_handle.await??;
 
     Ok(BenchReport {
         frames_sent: frames,
         frames_decoded,
         total_bytes,
         avg_fps: f64::from(frames_decoded) / elapsed,
+        pure_encode_p50_ms,
         encode_p50_ms: percentile(&encode_ms_samples, 50.0),
         encode_p95_ms: percentile(&encode_ms_samples, 95.0),
         decode_p50_ms: percentile(&decode_ms_samples, 50.0),

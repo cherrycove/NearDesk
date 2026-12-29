@@ -147,7 +147,10 @@ impl RemoteInput {
             return;
         }
         self.focused = true;
-        let m = i.modifiers;
+        let mut m = i.modifiers;
+        if let Some(down) = super_down() {
+            m.mac_cmd = down;
+        }
         let old = self.modifiers;
         for (code, was, pressed) in [
             (PhysicalKey::ControlLeft, old.ctrl, m.ctrl),
@@ -165,7 +168,7 @@ impl RemoteInput {
             send(InputEvent::MouseMove {
                 x: p.x.clamp(0., 1.),
                 y: p.y.clamp(0., 1.),
-                display_id: 0,
+                display_id: session.display_id(),
             });
         };
         for event in &i.events {
@@ -232,4 +235,61 @@ impl RemoteInput {
             }
         }
     }
+}
+
+// egui's command mirrors Ctrl on non-Apple targets. Only query Meta while
+// the controller window has focus. Native Wayland has no global keymap.
+#[cfg(target_os = "windows")]
+fn super_down() -> Option<bool> {
+    #[link(name = "user32")]
+    unsafe extern "system" {
+        fn GetKeyState(key: i32) -> i16;
+    }
+    // SAFETY: VK_LWIN and VK_RWIN are valid virtual keys.
+    Some(unsafe { GetKeyState(0x5b) < 0 || GetKeyState(0x5c) < 0 })
+}
+#[cfg(target_os = "linux")]
+fn super_down() -> Option<bool> {
+    use x11rb::{
+        connection::Connection, protocol::xproto::ConnectionExt, rust_connection::RustConnection,
+    };
+    fn open() -> Option<(RustConnection, Vec<usize>)> {
+        if std::env::var_os("WAYLAND_DISPLAY").is_some() {
+            return None;
+        }
+        let (conn, _) = RustConnection::connect(None).ok()?;
+        let min = conn.setup().min_keycode;
+        let max = conn.setup().max_keycode;
+        let map = conn
+            .get_keyboard_mapping(min, max - min + 1)
+            .ok()?
+            .reply()
+            .ok()?;
+        let keys = map
+            .keysyms
+            .chunks(map.keysyms_per_keycode as usize)
+            .enumerate()
+            .filter_map(|(i, row)| {
+                row.iter()
+                    .any(|k| matches!(*k, 0xffeb | 0xffec))
+                    .then_some(i + min as usize)
+            })
+            .collect();
+        Some((conn, keys))
+    }
+    thread_local! {
+        static X: Option<(RustConnection,Vec<usize>)> = open();
+    }
+    X.with(|x| {
+        let (conn, keys) = x.as_ref()?;
+        let state = conn.query_keymap().ok()?.reply().ok()?;
+        Some(
+            keys.iter()
+                .any(|&k| state.keys[k / 8] & (1 << (k % 8)) != 0),
+        )
+    })
+}
+#[cfg(not(any(target_os = "linux", target_os = "windows")))]
+fn super_down() -> Option<bool> {
+    None
 }

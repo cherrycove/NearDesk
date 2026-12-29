@@ -107,6 +107,9 @@ impl std::fmt::Display for ConnectionPathKind {
 /// Snapshot of transport-level path & latency telemetry for the status HUD.
 #[derive(Debug, Clone, Copy)]
 pub struct ConnectionStats {
+    pub bytes: u64,
+    pub sent: u64,
+    pub lost: u64,
     pub path_kind: ConnectionPathKind,
     pub rtt_ms: Option<f32>,
 }
@@ -361,6 +364,7 @@ pub struct ConnectionStatsHandle {
 impl ConnectionStatsHandle {
     #[must_use]
     pub fn stats(&self) -> ConnectionStats {
+        let stats = self.conn.stats();
         let paths = self.conn.paths();
         let selected = paths
             .iter()
@@ -368,6 +372,9 @@ impl ConnectionStatsHandle {
             .or_else(|| paths.iter().next());
         match selected {
             Some(p) => ConnectionStats {
+                bytes: stats.sent_bytes,
+                sent: stats.sent_packets,
+                lost: stats.lost_packets,
                 path_kind: if p.is_ip() {
                     ConnectionPathKind::Direct
                 } else if p.is_relay() {
@@ -378,6 +385,9 @@ impl ConnectionStatsHandle {
                 rtt_ms: Some(p.rtt().as_secs_f32() * 1000.0),
             },
             None => ConnectionStats {
+                bytes: stats.sent_bytes,
+                sent: stats.sent_packets,
+                lost: stats.lost_packets,
                 path_kind: ConnectionPathKind::Unknown,
                 rtt_ms: None,
             },
@@ -521,7 +531,7 @@ mod tests {
     async fn video_sender_resets_stale_streams_when_inflight_limit_exceeded() {
         let cfg = TransportConfig {
             relay: RelaySelection::Disabled,
-            max_inflight_video_streams: 1,
+            max_inflight_video_streams: 2,
             video_frame_timeout: Duration::from_secs(2),
         };
         let host_ep = TransportEndpoint::bind(cfg.clone())
@@ -536,7 +546,7 @@ mod tests {
             let _ = rx.recv().await;
 
             let mut video_tx = session.video_sender();
-            // Blast 20 large 512 KiB frames back-to-back with max_inflight=1 to exercise RESET_STREAM eviction
+            // Blast 20 large 512 KiB frames back-to-back with one protected IDR slot and one replaceable P slot to exercise RESET_STREAM eviction
             for seq in 0u64..20 {
                 let hdr = VideoFrameHeader {
                     seq,
@@ -628,6 +638,20 @@ mod tests {
                 )
                 .await?;
             let mut stream = peer.conn.accept_uni().await?;
+            // A delta frame cannot displace the only IDR. A stuck IDR
+            // must still be reset at the deadline.
+            let delta = VideoFrameHeader {
+                seq: 1,
+                is_keyframe: false,
+                ..header
+            };
+            sender.send_frame(&delta, &[0; 32]).await?;
+            assert_eq!(sender.stats().frames_dropped_stale, 1);
+            assert!(
+                tokio::time::timeout(Duration::from_millis(30), stream.received_reset())
+                    .await
+                    .is_err()
+            );
             let code = stream.received_reset().await?;
             assert_eq!(
                 code,
@@ -636,7 +660,7 @@ mod tests {
                 ))
             );
             sender.flush().await;
-            assert_eq!(sender.stats().frames_dropped_stale, 1);
+            assert_eq!(sender.stats().frames_dropped_stale, 2);
             Ok::<(), anyhow::Error>(())
         })
         .await??;

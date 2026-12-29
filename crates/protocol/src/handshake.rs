@@ -44,10 +44,9 @@ pub enum ColorSpace {
 /// Endpoint media capabilities exchanged during session handshake.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Capabilities {
-    /// Supported codecs ordered by preference (highest priority first).
-    pub codecs: Vec<CodecKind>,
-    /// Supported pixel formats ordered by preference (e.g. `[Yuv444, Nv12]`).
-    pub pixel_formats: Vec<PixelFormat>,
+    pub avc_intra: bool,
+    /// Exact pairs, never an implicit cross-product.
+    pub profiles: Vec<(CodecKind, PixelFormat)>,
     /// Maximum supported frame width.
     pub max_width: u32,
     /// Maximum supported frame height.
@@ -61,12 +60,12 @@ pub struct Capabilities {
 }
 
 impl Capabilities {
-    /// Default M1 capabilities (H.264 with NV12 + YUV444 GPU shader support).
+    /// Built-in OpenH264 profile.
     #[must_use]
-    pub fn default_m1() -> Self {
+    pub fn software() -> Self {
         Self {
-            codecs: vec![CodecKind::H264],
-            pixel_formats: vec![PixelFormat::Yuv444, PixelFormat::Nv12],
+            avc_intra: false,
+            profiles: vec![(CodecKind::H264, PixelFormat::Nv12)],
             max_width: 3840,
             max_height: 2160,
             max_fps: 60,
@@ -88,6 +87,7 @@ pub struct HandshakeRequest {
 /// Negotiated session parameters agreed upon by host and client.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct NegotiatedSession {
+    pub intra: bool,
     pub codec: CodecKind,
     pub pixel_format: PixelFormat,
     pub color_space: ColorSpace,
@@ -130,38 +130,15 @@ pub fn negotiate_session(
         ));
     }
 
-    let codec = host_caps
-        .codecs
-        .iter()
-        .find(|c| req.capabilities.codecs.contains(c))
-        .copied()
-        .ok_or_else(|| {
-            ProtocolError::IncompatibleCapabilities(format!(
-                "no common codec (host={:?}, client={:?})",
-                host_caps.codecs, req.capabilities.codecs
-            ))
-        })?;
-
-    // Prioritize highest sharpness pixel format supported by both sides.
-    let priority = [
-        PixelFormat::Yuv444,
-        PixelFormat::Nv12,
-        PixelFormat::I420,
-        PixelFormat::Bgra,
-    ];
-    let pixel_format = priority
-        .iter()
-        .find(|fmt| {
-            host_caps.pixel_formats.contains(fmt) && req.capabilities.pixel_formats.contains(fmt)
-        })
-        .copied()
-        .ok_or_else(|| {
-            ProtocolError::IncompatibleCapabilities(format!(
-                "no common pixel format (host={:?}, client={:?})",
-                host_caps.pixel_formats, req.capabilities.pixel_formats
-            ))
-        })?;
-
+    if req.capabilities.color_space != host_caps.color_space {
+        return Err(ProtocolError::IncompatibleCapabilities(
+            "incompatible color space".into(),
+        ));
+    }
+    let (codec, pixel_format) = PROFILES
+        .into_iter()
+        .find(|p| host_caps.profiles.contains(p) && req.capabilities.profiles.contains(p))
+        .ok_or_else(|| ProtocolError::IncompatibleCapabilities("no shared video profile".into()))?;
     let scale = (f64::from(host_caps.max_width.min(req.capabilities.max_width))
         / f64::from(host_display_width))
     .min(
@@ -176,12 +153,11 @@ pub fn negotiate_session(
             "invalid size or frame rate".into(),
         ));
     }
-    let target_fps = host_caps
-        .max_fps
-        .min(req.capabilities.max_fps)
-        .clamp(1, 120);
+    let target_fps = host_caps.max_fps.min(req.capabilities.max_fps).clamp(1, 60);
 
     Ok(NegotiatedSession {
+        intra: (codec, pixel_format) != (CodecKind::H264, PixelFormat::Nv12)
+            || (host_caps.avc_intra && req.capabilities.avc_intra),
         codec,
         pixel_format,
         color_space: host_caps.color_space,
@@ -191,4 +167,39 @@ pub fn negotiate_session(
         host_os: host_caps.os,
         client_os: req.capabilities.os,
     })
+}
+
+pub const PROFILES: [(CodecKind, PixelFormat); 4] = [
+    (CodecKind::Hevc, PixelFormat::Yuv444),
+    (CodecKind::H264, PixelFormat::Yuv444),
+    (CodecKind::Hevc, PixelFormat::Nv12),
+    (CodecKind::H264, PixelFormat::Nv12),
+];
+
+#[test]
+fn exact_pairs_in_quality_order() {
+    let host = Capabilities {
+        profiles: PROFILES.to_vec(),
+        avc_intra: true,
+        ..Capabilities::software()
+    };
+    let mut req = HandshakeRequest {
+        protocol_version: PROTOCOL_VERSION,
+        session_token: [9; 16],
+        client_name: "viewer".into(),
+        capabilities: host.clone(),
+    };
+    for profile in PROFILES {
+        let n = negotiate_session(&req, &host, &[9; 16], 1280, 720).unwrap();
+        assert_eq!((n.codec, n.pixel_format), profile);
+        assert!(n.intra);
+        req.capabilities.profiles.remove(0);
+    }
+    assert!(negotiate_session(&req, &host, &[9; 16], 1280, 720).is_err());
+    req.capabilities = Capabilities::software();
+    assert!(
+        !negotiate_session(&req, &host, &[9; 16], 1280, 720)
+            .unwrap()
+            .intra
+    );
 }

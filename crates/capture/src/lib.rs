@@ -64,11 +64,18 @@ pub struct CapturedFrame {
     pub timestamp_us: u64,
     /// True if frame contents changed relative to the previous captured frame.
     pub changed: bool,
-    pub data: Vec<u8>,
+    pub data: std::sync::Arc<Vec<u8>>,
 }
 
 /// Unified screen capture trait implemented by every platform backend and `SyntheticCapturer`.
 pub trait ScreenCapturer: Send {
+    /// Present only for a user-approved RemoteDesktop portal session.
+    fn portal_input(
+        &self,
+    ) -> Option<std::sync::mpsc::SyncSender<remote_assist_protocol::InputEvent>> {
+        None
+    }
+
     fn displays(&self) -> &[DisplayInfo];
     fn selected_display(&self) -> &DisplayInfo;
     fn select_display(&mut self, display_id: u32) -> Result<(), CaptureError>;
@@ -164,7 +171,7 @@ pub fn create_capturer(
                 } else {
                     Err(CaptureError::SessionUnavailable(format!(
                         "Wayland session '{wayland_display}' detected without XWayland or `wayland-pipewire` feature. \
-                         Native portal capture is reserved for M2. Use X11 or --synthetic."
+                         Rebuild with wayland-pipewire. Use X11 or --synthetic."
                     )))
                 }
             }
@@ -184,16 +191,11 @@ pub fn create_capturer(
     }
 }
 
-/// Fast FNV-1a sampled hash to detect whether a frame changed compared to the previous capture.
+/// Hash every channel, including small cursor or single-glyph changes.
 #[must_use]
 pub(crate) fn quick_frame_hash(data: &[u8]) -> u64 {
-    let mut hash: u64 = 0xcbf2_9ce4_8422_2325;
-    let step = (data.len() / 2048).max(1);
-    let mut idx = 0;
-    while idx < data.len() {
-        hash ^= u64::from(data[idx]);
-        hash = hash.wrapping_mul(0x0100_0000_01b3);
-        idx = idx.saturating_add(step);
-    }
-    hash
+    use std::hash::Hasher;
+    let mut h = std::collections::hash_map::DefaultHasher::new();
+    h.write(data);
+    h.finish()
 }

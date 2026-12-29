@@ -1,46 +1,79 @@
-//! Hardware video codec backend registry and M2 extension seam.
-//!
-//! M1 ships with the zero-dependency OpenH264 software backend enabled by default so
-//! `cargo build --workspace` succeeds everywhere without requiring system FFmpeg/VAAPI headers.
-//! Hardware backends (Apple VideoToolbox, NVIDIA NVENC, Linux VAAPI) plug into this module
-//! behind the `hwcodec` feature in M2.
+//! Optional system FFmpeg backend. Only a successful elementary-stream round
+//! trip can register a profile. All hardware packets are independent IDRs.
+use crate::{
+    CodecError, EncoderConfig, OpenH264Decoder, OpenH264Encoder, VideoDecoder, VideoEncoder,
+};
+use remote_assist_protocol::{Capabilities, CodecKind, PixelFormat};
+type Profile = (CodecKind, PixelFormat);
 
-/// Hardware-accelerated codec backends targeted for M2 across macOS, Linux, and Windows.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum HardwareBackend {
-    /// Apple VideoToolbox (macOS H.264 / HEVC / YUV444).
-    VideoToolbox,
-    /// NVIDIA NVENC / NVDEC (Linux & Windows H.264 / HEVC / YUV444).
-    Nvenc,
-    /// Linux VA-API (Intel QuickSync / AMD VCN on Ubuntu 26).
-    Vaapi,
-    /// Windows Media Foundation / Direct3D11 hardware transform.
-    MediaFoundation,
+#[cfg(feature = "hwcodec")]
+mod ffmpeg;
+
+#[derive(Default)]
+pub struct Registry {
+    #[cfg(feature = "hwcodec")]
+    devices: Vec<(Profile, ffmpeg::Device)>,
 }
 
-/// Reports candidate hardware backends for the current OS (compiled when `hwcodec` is enabled).
-#[must_use]
-pub fn candidate_hw_backends() -> &'static [HardwareBackend] {
-    #[cfg(target_os = "macos")]
-    {
-        &[HardwareBackend::VideoToolbox]
+impl Registry {
+    pub fn probe(width: u32, height: u32) -> Self {
+        #[cfg(feature = "hwcodec")]
+        if std::env::var("RA_HW").as_deref() != Ok("off") {
+            return Self {
+                devices: ffmpeg::probe(width, height),
+            };
+        }
+        let _ = (width, height);
+        Self::default()
     }
-    #[cfg(target_os = "linux")]
-    {
-        &[HardwareBackend::Vaapi, HardwareBackend::Nvenc]
-    }
-    #[cfg(target_os = "windows")]
-    {
-        &[HardwareBackend::Nvenc, HardwareBackend::MediaFoundation]
-    }
-    #[cfg(not(any(target_os = "linux", target_os = "macos", target_os = "windows")))]
-    {
-        &[]
-    }
-}
 
-/// Returns whether the `hwcodec` Cargo feature was enabled at compile time.
-#[must_use]
-pub const fn is_hwcodec_feature_enabled() -> bool {
-    cfg!(feature = "hwcodec")
+    pub fn capabilities(&self) -> Capabilities {
+        #[cfg(feature = "hwcodec")]
+        {
+            let mut caps = Capabilities::software();
+            for &(profile, _) in &self.devices {
+                if !caps.profiles.contains(&profile) {
+                    caps.profiles.push(profile);
+                }
+                if profile == (CodecKind::H264, PixelFormat::Nv12) {
+                    caps.avc_intra = true;
+                }
+            }
+            caps
+        }
+        #[cfg(not(feature = "hwcodec"))]
+        Capabilities::software()
+    }
+
+    pub fn encoder(
+        &self,
+        profile: Profile,
+        intra: bool,
+        cfg: EncoderConfig,
+    ) -> Result<Box<dyn VideoEncoder>, CodecError> {
+        #[cfg(feature = "hwcodec")]
+        if intra && let Some(&(_, device)) = self.devices.iter().find(|(p, _)| *p == profile) {
+            return Ok(Box::new(ffmpeg::Codec::new(profile, device, cfg)));
+        }
+        if intra || profile != (CodecKind::H264, PixelFormat::Nv12) {
+            return Err(CodecError::UnsupportedPixelFormat(profile.1));
+        }
+        Ok(Box::new(OpenH264Encoder::new(cfg)?))
+    }
+
+    pub fn decoder(
+        &self,
+        profile: Profile,
+        intra: bool,
+        cfg: EncoderConfig,
+    ) -> Result<Box<dyn VideoDecoder>, CodecError> {
+        #[cfg(feature = "hwcodec")]
+        if intra && let Some(&(_, device)) = self.devices.iter().find(|(p, _)| *p == profile) {
+            return Ok(Box::new(ffmpeg::Codec::new(profile, device, cfg)));
+        }
+        if intra || profile != (CodecKind::H264, PixelFormat::Nv12) {
+            return Err(CodecError::UnsupportedPixelFormat(profile.1));
+        }
+        Ok(Box::new(OpenH264Decoder::new(cfg.color_space)?))
+    }
 }

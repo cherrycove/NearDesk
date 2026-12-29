@@ -1,4 +1,4 @@
-use std::collections::VecDeque;
+use std::collections::{BTreeMap, VecDeque};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
@@ -25,6 +25,7 @@ pub struct VideoSendStats {
 }
 
 struct InflightStream {
+    key: bool,
     seq: u64,
     cancel_tx: Option<oneshot::Sender<()>>,
     handle: JoinHandle<()>,
@@ -42,7 +43,7 @@ struct SharedCounters {
 /// Guarantees low latency with zero Head-of-Line blocking:
 /// - Never uses `send_datagram`.
 /// - Enforces `max_inflight` concurrent streams; if a new frame arrives while saturated,
-///   the oldest in-flight stream is actively cancelled via QUIC `RESET_STREAM`.
+///   the oldest non-key stream is actively cancelled via QUIC `RESET_STREAM`.
 /// - Enforces `frame_timeout`; any frame stuck longer than `frame_timeout` is reset cleanly.
 pub struct VideoStreamSender {
     conn: Connection,
@@ -74,7 +75,7 @@ impl VideoStreamSender {
     }
 
     /// Schedules a video frame onto a fresh unidirectional QUIC stream.
-    /// Evicts the oldest in-flight frame via QUIC `RESET_STREAM` if `max_inflight` is reached.
+    /// Evicts the oldest non-key frame via QUIC `RESET_STREAM` if `max_inflight` is reached.
     pub async fn send_frame(
         &mut self,
         header: &VideoFrameHeader,
@@ -83,8 +84,18 @@ impl VideoStreamSender {
         let wire = encode_video_frame(header, payload)?;
         self.prune_finished();
 
+        self.counters
+            .frames_scheduled
+            .fetch_add(1, Ordering::Relaxed);
         while self.inflight.len() >= self.max_inflight {
-            if let Some(mut oldest) = self.inflight.pop_front() {
+            let Some(index) = victim(self.inflight.iter().map(|f| f.key), header.is_keyframe)
+            else {
+                self.counters
+                    .frames_dropped_stale
+                    .fetch_add(1, Ordering::Relaxed);
+                return Ok(());
+            };
+            if let Some(mut oldest) = self.inflight.remove(index) {
                 if let Some(cancel) = oldest.cancel_tx.take() {
                     let _ = cancel.send(());
                 }
@@ -102,7 +113,6 @@ impl VideoStreamSender {
         let deadline = tokio::time::Instant::now() + self.frame_timeout;
         let counters = Arc::clone(&self.counters);
         let seq = header.seq;
-        counters.frames_scheduled.fetch_add(1, Ordering::Relaxed);
 
         let handle = tokio::spawn(async move {
             let open_res = tokio::select! {
@@ -154,6 +164,7 @@ impl VideoStreamSender {
         });
 
         self.inflight.push_back(InflightStream {
+            key: header.is_keyframe,
             seq,
             cancel_tx: Some(cancel_tx),
             handle,
@@ -199,16 +210,18 @@ impl VideoStreamReceiver {
         let (tx, rx) = mpsc::channel(2);
         let acceptor = tokio::spawn(async move {
             let mut readers = tokio::task::JoinSet::new();
-            let mut latest = None;
+            let mut pending = Reorder::default();
             loop {
+                while let Some(frame) = pending.ready(tokio::time::Instant::now()) {
+                    if tx.send(frame).await.is_err() {
+                        return;
+                    }
+                }
                 tokio::select! {
+                    _ = tokio::time::sleep_until(pending.deadline()), if !pending.frames.is_empty() => {}
                     Some(result)=readers.join_next(), if !readers.is_empty()=>{
                         if let Ok(Ok(Ok(frame)))=result {
-                            let frame: ReceivedVideoFrame=frame;
-                            if latest.is_none_or(|seq|frame.header.seq>seq) {
-                                latest=Some(frame.header.seq);
-                                if tx.send(frame).await.is_err(){break}
-                            }
+                            pending.insert(frame);
                         }
                     }
                     result=conn.accept_uni(), if readers.len()<4=>{
@@ -277,4 +290,84 @@ async fn read_video_uni_stream(
 
 fn postcard_decode_header(bytes: &[u8]) -> Result<VideoFrameHeader, TransportError> {
     remote_assist_protocol::framing::decode_video_header(bytes).map_err(TransportError::Protocol)
+}
+
+fn victim(mut keys: impl Iterator<Item = bool>, incoming_key: bool) -> Option<usize> {
+    keys.position(|k| !k).or(incoming_key.then_some(0))
+}
+
+#[test]
+fn preserve_idr_under_pressure() {
+    assert_eq!(victim([true, false, false].into_iter(), false), Some(1));
+    assert_eq!(victim([true].into_iter(), false), None);
+    assert_eq!(victim([true].into_iter(), true), Some(0));
+}
+
+// Independent streams may complete in reverse order. A small delta must
+// not advance the receive cursor past the IDR that it depends on. Bound
+// the wait for missing/reset streams to one frame at 60 Hz and four slots.
+#[derive(Default)]
+struct Reorder {
+    next: u64,
+    frames: BTreeMap<u64, (tokio::time::Instant, ReceivedVideoFrame)>,
+}
+impl Reorder {
+    fn insert(&mut self, frame: ReceivedVideoFrame) {
+        let seq = frame.header.seq;
+        if seq >= self.next {
+            self.frames
+                .entry(seq)
+                .or_insert_with(|| (tokio::time::Instant::now(), frame));
+        }
+    }
+    fn deadline(&self) -> tokio::time::Instant {
+        self.frames
+            .values()
+            .map(|(at, _)| *at)
+            .min()
+            .unwrap_or_else(tokio::time::Instant::now)
+            + Duration::from_millis(16)
+    }
+    fn ready(&mut self, now: tokio::time::Instant) -> Option<ReceivedVideoFrame> {
+        let (&seq, (_, frame)) = self.frames.first_key_value()?;
+        if seq != self.next
+            && !frame.header.is_keyframe
+            && self.frames.len() < 4
+            && now < self.deadline()
+        {
+            return None;
+        }
+        self.next = seq.saturating_add(1);
+        self.frames.pop_first().map(|(_, (_, frame))| frame)
+    }
+}
+
+#[test]
+fn reordered_delta_waits_for_idr_and_skips_reset_after_deadline() {
+    use remote_assist_protocol::{CodecKind, PixelFormat};
+    let frame = |seq| ReceivedVideoFrame {
+        header: VideoFrameHeader {
+            seq,
+            timestamp_us: 0,
+            width: 320,
+            height: 180,
+            pixel_format: PixelFormat::Nv12,
+            codec: CodecKind::H264,
+            is_keyframe: seq == 0,
+            payload_len: 0,
+        },
+        payload: vec![],
+    };
+    let mut buffer = Reorder::default();
+    let now = tokio::time::Instant::now();
+    buffer.insert(frame(1));
+    assert!(buffer.ready(now).is_none());
+    buffer.insert(frame(0));
+    assert_eq!(buffer.ready(now).unwrap().header.seq, 0);
+    assert_eq!(buffer.ready(now).unwrap().header.seq, 1);
+    buffer.insert(frame(3));
+    assert!(buffer.ready(now).is_none());
+    assert_eq!(buffer.ready(buffer.deadline()).unwrap().header.seq, 3);
+    buffer.insert(frame(2));
+    assert!(buffer.ready(now).is_none());
 }

@@ -13,12 +13,14 @@ use crate::{CodecError, DecodedFrame, EncodedFrame, EncoderConfig, VideoDecoder,
 
 /// Low-latency OpenH264 software encoder configured for screen sharing:
 /// - Zero B-frames (OpenH264 baseline/constrained profile emits only I/P frames)
-/// - `UsageType::ScreenContentRealTime` for sharp desktop edges
+/// - Four-thread CameraVideoRealTime by default, optional ScreenContentRealTime
 /// - BT.709 VUI color signaling
 /// - On-demand IDR keyframe (`request_keyframe`) and dynamic bitrate control
 pub struct OpenH264Encoder {
     settings: EncoderConfig,
     encoder: Encoder,
+    /// Time spent inside encode_at, excluding capture, color conversion and packing.
+    pub last_encode: std::time::Duration,
     seq: u64,
     force_keyframe_next: bool,
     y_buf: Vec<u8>,
@@ -33,6 +35,7 @@ impl OpenH264Encoder {
         Ok(Self {
             settings,
             encoder,
+            last_encode: Default::default(),
             seq: 0,
             force_keyframe_next: true,
             y_buf: Vec::new(),
@@ -59,7 +62,18 @@ fn build_oh264_encoder(settings: EncoderConfig) -> Result<Encoder, CodecError> {
         ColorSpace::Bt709Full => VuiConfig::bt709_full(),
     };
     let cfg = Oh264Config::new()
-        .usage_type(UsageType::ScreenContentRealTime)
+        .usage_type(if std::env::var("RA_OPENH264").as_deref() == Ok("screen") {
+            UsageType::ScreenContentRealTime
+        } else {
+            UsageType::CameraVideoRealTime
+        })
+        .num_threads(
+            std::env::var("RA_THREADS")
+                .ok()
+                .and_then(|v| v.parse::<u16>().ok())
+                .unwrap_or(4)
+                .clamp(1, 16),
+        )
         .bitrate(BitRate::from_bps(settings.bitrate_bps.max(200_000)))
         .max_frame_rate(FrameRate::from_hz(f32::from(settings.target_fps.max(1))))
         .rate_control_mode(RateControlMode::Bitrate)
@@ -145,6 +159,7 @@ impl VideoEncoder for OpenH264Encoder {
             (w, h),
             (w, w / 2, w / 2),
         );
+        let started = std::time::Instant::now();
         let bitstream = self
             .encoder
             .encode_at(
@@ -153,6 +168,7 @@ impl VideoEncoder for OpenH264Encoder {
             )
             .map_err(|e| CodecError::Encode(format!("OpenH264 encode failed: {e}")))?;
 
+        self.last_encode = started.elapsed();
         if matches!(bitstream.frame_type(), FrameType::Skip) {
             return Ok(None);
         }

@@ -15,7 +15,8 @@ pub struct SyntheticCapturer {
     frame_index: u64,
     start: Instant,
     static_mode: bool,
-    buffer: Vec<u8>,
+    buffer: std::sync::Arc<Vec<u8>>,
+    background: Vec<u8>,
 }
 
 impl SyntheticCapturer {
@@ -24,7 +25,7 @@ impl SyntheticCapturer {
         // Ensure even dimensions for YUV420 / H.264 encoders.
         let w = (width.max(64)) & !1;
         let h = (height.max(64)) & !1;
-        let displays = vec![DisplayInfo {
+        let mut displays = vec![DisplayInfo {
             id: 0,
             name: format!("Synthetic Display ({w}x{h})"),
             width: w,
@@ -34,6 +35,16 @@ impl SyntheticCapturer {
             scale_factor: 1.0,
             is_primary: true,
         }];
+        displays.push(DisplayInfo {
+            id: 1,
+            name: "Synthetic portrait".into(),
+            x: w as i32,
+            y: 0,
+            width: h,
+            height: w,
+            is_primary: false,
+            scale_factor: 1.0,
+        });
         let buffer = vec![0u8; (w as usize) * (h as usize) * 4];
         Self {
             displays,
@@ -41,7 +52,8 @@ impl SyntheticCapturer {
             frame_index: 0,
             start: Instant::now(),
             static_mode: false,
-            buffer,
+            buffer: buffer.into(),
+            background: vec![],
         }
     }
 
@@ -54,60 +66,87 @@ impl SyntheticCapturer {
 
     fn render_pattern(&mut self, w: usize, h: usize, tick: u64) {
         let stride = w * 4;
-        if self.buffer.len() != stride * h {
-            self.buffer.resize(stride * h, 0);
-        }
+        let buffer = std::sync::Arc::make_mut(&mut self.buffer);
+        let bar_h = 20.min(h / 8);
+        let pointer = |tick: u64| {
+            (
+                ((tick as usize * 17) % w.saturating_sub(40).max(1)) + 16,
+                (((tick as usize * 11) % h.saturating_sub(140).max(1)) + 110).min(h - 24),
+            )
+        };
+        if tick == 0 {
+            buffer.resize(stride * h, 0);
+            // Dark editor background (#181C24) with 1px grid every 64px
+            for y in 0..h {
+                let row_off = y * stride;
+                let is_grid_y = y % 64 == 0;
+                for x in 0..w {
+                    let px = row_off + x * 4;
+                    let is_grid = is_grid_y || (x % 64 == 0);
+                    let (b, g, r) = if is_grid {
+                        (0x42, 0x38, 0x2E)
+                    } else {
+                        (0x24, 0x1C, 0x18)
+                    };
+                    buffer[px] = b;
+                    buffer[px + 1] = g;
+                    buffer[px + 2] = r;
+                    buffer[px + 3] = 0xFF;
+                }
+            }
 
-        // Dark editor background (#181C24) with 1px grid every 64px
-        for y in 0..h {
-            let row_off = y * stride;
-            let is_grid_y = y % 64 == 0;
-            for x in 0..w {
-                let px = row_off + x * 4;
-                let is_grid = is_grid_y || (x % 64 == 0);
-                let (b, g, r) = if is_grid {
-                    (0x42, 0x38, 0x2E)
-                } else {
-                    (0x24, 0x1C, 0x18)
-                };
-                self.buffer[px] = b;
-                self.buffer[px + 1] = g;
-                self.buffer[px + 2] = r;
-                self.buffer[px + 3] = 0xFF;
+            // Top color bar swatches for BT.709 color accuracy checks
+            let colors: [(u8, u8, u8); 6] = [
+                (0xFF, 0xFF, 0xFF), // White
+                (0x40, 0xD0, 0xFF), // Warm Yellow/Amber (BGR)
+                (0xE8, 0xC8, 0x40), // Cyan
+                (0x60, 0xD8, 0x60), // Green
+                (0x60, 0x60, 0xF0), // Red
+                (0xF0, 0x80, 0x40), // Blue
+            ];
+
+            let swatch_w = (w / colors.len()).max(1);
+            for (i, &(b, g, r)) in colors.iter().enumerate() {
+                let x0 = i * swatch_w;
+                let x1 = ((i + 1) * swatch_w).min(w);
+                fill_rect(buffer, w, h, x0, 0, x1 - x0, bar_h, b, g, r);
+            }
+
+            // High-contrast crisp text lines (1px / 2px sharp strokes for readability checks)
+            draw_text_8x8(
+                buffer,
+                w,
+                h,
+                24,
+                bar_h + 24,
+                2,
+                "REMOTE-ASSIST M1 MVP",
+                (0xF8, 0xF4, 0xEE),
+            );
+            draw_text_8x8(
+                buffer,
+                w,
+                h,
+                24,
+                bar_h + 80,
+                1,
+                "0123456789 ABCDEFGHIJKLMNOPQRSTUVWXYZ",
+                (0xE0, 0xE0, 0xE0),
+            );
+
+            self.background.clone_from(buffer);
+        } else {
+            let (x, y) = pointer(tick - 1);
+            for (x, y, rw, rh) in [(x, y, 22, 22), (24, bar_h + 52, 380, 14)] {
+                for row in y..(y + rh).min(h) {
+                    let range = row * stride + x * 4..row * stride + (x + rw).min(w) * 4;
+                    buffer[range.clone()].copy_from_slice(&self.background[range]);
+                }
             }
         }
-
-        // Top color bar swatches for BT.709 color accuracy checks
-        let colors: [(u8, u8, u8); 6] = [
-            (0xFF, 0xFF, 0xFF), // White
-            (0x40, 0xD0, 0xFF), // Warm Yellow/Amber (BGR)
-            (0xE8, 0xC8, 0x40), // Cyan
-            (0x60, 0xD8, 0x60), // Green
-            (0x60, 0x60, 0xF0), // Red
-            (0xF0, 0x80, 0x40), // Blue
-        ];
-        let bar_h = 20.min(h / 8);
-        let swatch_w = (w / colors.len()).max(1);
-        for (i, &(b, g, r)) in colors.iter().enumerate() {
-            let x0 = i * swatch_w;
-            let x1 = ((i + 1) * swatch_w).min(w);
-            fill_rect(&mut self.buffer, w, h, x0, 0, x1 - x0, bar_h, b, g, r);
-        }
-
-        // High-contrast crisp text lines (1px / 2px sharp strokes for readability checks)
-        draw_text_8x8(
-            &mut self.buffer,
-            w,
-            h,
-            24,
-            bar_h + 24,
-            2,
-            "REMOTE-ASSIST M1 MVP",
-            (0xF8, 0xF4, 0xEE),
-        );
         let status_line = format!("FRAME {:05}  {}X{}", tick, w, h);
         draw_text_8x8(
-            &mut self.buffer,
+            buffer,
             w,
             h,
             24,
@@ -116,45 +155,10 @@ impl SyntheticCapturer {
             &status_line,
             (0x88, 0xE5, 0x9A),
         );
-        draw_text_8x8(
-            &mut self.buffer,
-            w,
-            h,
-            24,
-            bar_h + 80,
-            1,
-            "0123456789 ABCDEFGHIJKLMNOPQRSTUVWXYZ",
-            (0xE0, 0xE0, 0xE0),
-        );
-
-        // Animated moving pointer + high-contrast target block
-        let cx = ((tick as usize * 17) % w.saturating_sub(40).max(1)) + 16;
-        let cy = (((tick as usize * 11) % h.saturating_sub(140).max(1)) + 110).min(h - 24);
-        fill_rect(&mut self.buffer, w, h, cx, cy, 22, 22, 0x30, 0xA0, 0xFF);
-        fill_rect(
-            &mut self.buffer,
-            w,
-            h,
-            cx + 4,
-            cy + 4,
-            14,
-            14,
-            0x10,
-            0x10,
-            0x10,
-        );
-        fill_rect(
-            &mut self.buffer,
-            w,
-            h,
-            cx + 9,
-            cy + 9,
-            4,
-            4,
-            0xFF,
-            0xFF,
-            0xFF,
-        );
+        let (cx, cy) = pointer(tick);
+        fill_rect(buffer, w, h, cx, cy, 22, 22, 0x30, 0xA0, 0xFF);
+        fill_rect(buffer, w, h, cx + 4, cy + 4, 14, 14, 0x10, 0x10, 0x10);
+        fill_rect(buffer, w, h, cx + 9, cy + 9, 4, 4, 0xFF, 0xFF, 0xFF);
     }
 }
 
@@ -174,6 +178,7 @@ impl ScreenCapturer for SyntheticCapturer {
             .position(|d| d.id == display_id)
             .ok_or(CaptureError::DisplayNotFound(display_id))?;
         self.selected_idx = idx;
+        self.frame_index = 0;
         Ok(())
     }
 
@@ -322,7 +327,7 @@ mod tests {
     #[test]
     fn synthetic_capturer_produces_valid_bgra_frames() {
         let mut cap = SyntheticCapturer::new(320, 180);
-        assert_eq!(cap.displays().len(), 1);
+        assert_eq!(cap.displays().len(), 2);
         let f1 = cap.capture_frame().expect("frame 1");
         let f2 = cap.capture_frame().expect("frame 2");
         assert_eq!(f1.width, 320);

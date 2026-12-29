@@ -24,3 +24,10 @@ remote-assist-transport.workspace = true
 tokio.workspace = true
 tracing.workspace = true
 tracing-subscriber.workspace = true
+
+[features]
+hwcodec = ["remote-assist-codec/hwcodec"]
+wayland-pipewire = ["remote-assist-capture/wayland-pipewire"]
+
+[target.'cfg(target_os = "linux")'.dependencies]
+x11rb.workspace = true

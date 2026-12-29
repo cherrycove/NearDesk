@@ -2,17 +2,15 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
+use crate::flow::{Abr, Activity};
 use parking_lot::Mutex;
 use rand::RngCore;
 use remote_assist_capture::create_capturer;
-use remote_assist_codec::{
-    EncoderConfig, OpenH264Decoder, OpenH264Encoder, VideoDecoder, VideoEncoder,
-};
+use remote_assist_codec::{EncoderConfig, hw::Registry};
 use remote_assist_input::{DisplayGeometry, EnigoInjector, SafeInputInjector};
 use remote_assist_protocol::{
-    Capabilities, CodecKind, ColorSpace, ConnectionTicket, ControlMessage, HandshakeRequest,
-    HandshakeResponse, InputEvent, KeyframeReason, PROTOCOL_VERSION, PixelFormat, VideoFrameHeader,
-    negotiate_session,
+    CodecKind, ConnectionTicket, ControlMessage, HandshakeRequest, HandshakeResponse, InputEvent,
+    KeyframeReason, PROTOCOL_VERSION, PixelFormat, VideoFrameHeader, negotiate_session,
 };
 use remote_assist_transport::{
     ConnectionPathKind, RelaySelection, TransportConfig, TransportEndpoint,
@@ -50,6 +48,14 @@ pub struct SessionTelemetry {
     pub path_kind: ConnectionPathKind,
     pub rtt_ms: Option<f32>,
     pub fps: f32,
+    pub codec: CodecKind,
+    pub kbps: f32,
+    pub encode_ms: f32,
+    pub decode_ms: f32,
+    pub displays: Vec<(u32, String)>,
+    pub selected: u32,
+    pub skipped: u64,
+    pub sent_bytes: u64,
     pub width: u32,
     pub height: u32,
     pub pixel_format: PixelFormat,
@@ -64,6 +70,14 @@ impl Default for SessionTelemetry {
             path_kind: ConnectionPathKind::Unknown,
             rtt_ms: None,
             fps: 0.0,
+            codec: CodecKind::H264,
+            kbps: 0.,
+            encode_ms: 0.,
+            decode_ms: 0.,
+            displays: vec![],
+            selected: 0,
+            skipped: 0,
+            sent_bytes: 0,
             width: 0,
             height: 0,
             pixel_format: PixelFormat::Nv12,
@@ -78,6 +92,7 @@ impl Default for SessionTelemetry {
 pub struct HostOptions {
     pub relay: RelaySelection,
     pub force_synthetic: bool,
+    pub static_pattern: bool,
     pub synthetic_width: u32,
     pub synthetic_height: u32,
     pub target_fps: u16,
@@ -99,6 +114,15 @@ pub struct ActiveSession {
 }
 
 impl ActiveSession {
+    pub fn select_display(&self, id: u32) {
+        if let Some(tx) = &self.control_tx {
+            let _ = tx.send(ControlMessage::SelectDisplay(id));
+        }
+    }
+    pub fn display_id(&self) -> u32 {
+        self.telemetry.lock().selected
+    }
+
     /// Queues an [`InputEvent`] to be sent over the reliable control stream (Client mode).
     pub fn send_input(&self, event: InputEvent) {
         if let Some(tx) = &self.control_tx {
@@ -269,17 +293,34 @@ async fn run_host_peer_loop(
         req.session_token == expected_token && req.protocol_version == PROTOCOL_VERSION,
         "invalid ticket or protocol version"
     );
-    let mut capturer = create_capturer(
-        opts.force_synthetic,
-        opts.synthetic_width,
-        opts.synthetic_height,
-    )?;
+    let options = opts.clone();
+    let (mut capturer, registry) = tokio::task::spawn_blocking(move || {
+        let cap: Box<dyn remote_assist_capture::ScreenCapturer> =
+            if options.static_pattern && options.force_synthetic {
+                Box::new(
+                    remote_assist_capture::SyntheticCapturer::new(
+                        options.synthetic_width,
+                        options.synthetic_height,
+                    )
+                    .with_static_mode(true),
+                )
+            } else {
+                create_capturer(
+                    options.force_synthetic,
+                    options.synthetic_width,
+                    options.synthetic_height,
+                )?
+            };
+        let d = cap.selected_display();
+        let registry = Registry::probe(d.width.min(3840) & !1, d.height.min(2160) & !1);
+        Ok::<_, anyhow::Error>((cap, registry))
+    })
+    .await??;
     let display = capturer.selected_display().clone();
-    let mut host_caps = Capabilities::default_m1();
-    host_caps.pixel_formats = vec![PixelFormat::Nv12];
+    let mut host_caps = registry.capabilities();
     host_caps.max_fps = opts.target_fps;
 
-    let negotiated = match negotiate_session(
+    let mut negotiated = match negotiate_session(
         &req,
         &host_caps,
         &expected_token,
@@ -293,7 +334,7 @@ async fn run_host_peer_loop(
                     accepted: true,
                     reject_reason: None,
                     negotiated: Some(neg.clone()),
-                    host_capabilities: host_caps,
+                    host_capabilities: host_caps.clone(),
                 }))
                 .await?;
             neg
@@ -305,7 +346,7 @@ async fn run_host_peer_loop(
                     accepted: false,
                     reject_reason: Some(e.to_string()),
                     negotiated: None,
-                    host_capabilities: host_caps,
+                    host_capabilities: host_caps.clone(),
                 }))
                 .await;
             return Err(e.into());
@@ -318,14 +359,34 @@ async fn run_host_peer_loop(
         t.width = negotiated.width;
         t.height = negotiated.height;
         t.pixel_format = negotiated.pixel_format;
+        t.codec = negotiated.codec;
+        t.selected = display.id;
+        t.displays = capturer
+            .displays()
+            .iter()
+            .map(|d| (d.id, d.name.clone()))
+            .collect();
     }
     on_repaint();
 
+    let items = telemetry.lock().displays.clone();
+    ctrl_tx
+        .send(&ControlMessage::Displays {
+            items: items.clone(),
+            selected: display.id,
+        })
+        .await?;
+    let (updates, mut reports) = mpsc::channel(4);
+    let (switch, mut requested) = watch::channel(display.id);
+    let (geometry, geom_rx) = watch::channel((display.id, geometry_for(&display)));
+    let activity = Arc::new(AtomicBool::new(false));
+    let input_seen = activity.clone();
     // Synthetic sources never inject or retain remote input.
-    let geom = DisplayGeometry::new(display.x, display.y, display.width, display.height);
+    let geom = geometry_for(&display);
     let swap_cmd_ctrl = (negotiated.client_os == remote_assist_protocol::HostOs::MacOs)
         != cfg!(target_os = "macos");
-    let mut injector = if opts.force_synthetic {
+    let portal = capturer.portal_input();
+    let mut injector = if opts.force_synthetic || portal.is_some() {
         None
     } else {
         Some(SafeInputInjector::new(
@@ -343,13 +404,71 @@ async fn run_host_peer_loop(
     let disc_clone = Arc::clone(&peer_disconnected);
     let mut ctrl_task = tokio::task::JoinSet::new();
     ctrl_task.spawn(async move {
-        while let Ok(msg) = ctrl_rx.recv().await {
+        let mut portal_keys = remote_assist_input::ModifierTracker::new(swap_cmd_ctrl);
+        let mut reader = tokio::task::JoinSet::new();
+        let (incoming, mut messages) = mpsc::channel(16);
+        reader.spawn(async move {
+            while let Ok(msg) = ctrl_rx.recv().await {
+                if incoming.send(msg).await.is_err() {
+                    break;
+                }
+            }
+        });
+        loop {
+            let msg = tokio::select! {
+                Some(update) = reports.recv() => {
+                    if ctrl_tx.send(&update).await.is_err() { break }
+                    continue
+                }
+                msg = messages.recv() => {
+                    let Some(m) = msg else { break };
+                    m
+                }
+            };
+
             match msg {
+                ControlMessage::SelectDisplay(id) => {
+                    switch.send_replace(id);
+                }
                 ControlMessage::Input(ev) => {
-                    if let Some(inj) = injector.as_mut()
-                        && let Err(e) = inj.handle_event(&ev)
-                    {
-                        tracing::debug!("input inject error: {e}");
+                    input_seen.store(true, Ordering::Release);
+                    let (id, geom) = *geom_rx.borrow();
+                    if matches!(ev, InputEvent::MouseMove{display_id,..} if display_id!=id) {
+                        continue;
+                    }
+                    if let Some(p) = &portal {
+                        let ev = match ev {
+                            InputEvent::Key { code, pressed } => InputEvent::Key {
+                                code: portal_keys.process_key(code, pressed),
+                                pressed,
+                            },
+                            InputEvent::ReleaseAllModifiers => {
+                                let _ = portal_keys.drain_held();
+                                InputEvent::ReleaseAllModifiers
+                            }
+                            other => other,
+                        };
+                        match p.try_send(ev) {
+                            Ok(()) => {}
+                            Err(std::sync::mpsc::TrySendError::Disconnected(_)) => break,
+                            Err(std::sync::mpsc::TrySendError::Full(event)) => {
+                                // Preserve key/button releases without blocking the async worker.
+                                let tx = p.clone();
+                                if !matches!(
+                                    tokio::task::spawn_blocking(move || tx.send(event)).await,
+                                    Ok(Ok(()))
+                                ) {
+                                    break;
+                                }
+                            }
+                        }
+                        continue;
+                    }
+                    if let Some(inj) = injector.as_mut() {
+                        inj.set_geometry(geom);
+                        if let Err(e) = inj.handle_event(&ev) {
+                            tracing::debug!("input inject error: {e}");
+                        }
                     }
                 }
                 ControlMessage::RequestKeyframe { .. } => {
@@ -380,7 +499,15 @@ async fn run_host_peer_loop(
     let mut enc_cfg = EncoderConfig::low_latency_default(negotiated.width, negotiated.height);
     enc_cfg.target_fps = negotiated.target_fps;
     enc_cfg.bitrate_bps = opts.bitrate_kbps.saturating_mul(1000).max(500_000);
-    let mut encoder = OpenH264Encoder::new(enc_cfg)?;
+    enc_cfg.pixel_format = negotiated.pixel_format;
+    let profile = (negotiated.codec, negotiated.pixel_format);
+    let mut encoder = registry.encoder(profile, negotiated.intra, enc_cfg)?;
+    let mut gate = Activity::default();
+    let mut abr = Abr::new(enc_cfg.bitrate_bps);
+    let mut seq = 0;
+    let mut bytes = 0usize;
+    let mut encode_ms = 0.;
+    let mut next = tokio::time::Instant::now();
     let mut video_tx = session.video_sender();
     let stats_handle = session.stats_handle();
 
@@ -393,36 +520,78 @@ async fn run_host_peer_loop(
             break;
         }
 
-        let tick_start = Instant::now();
-        let force = pli_flag.swap(false, Ordering::AcqRel);
-        let (cap, codec, encoded) = tokio::task::spawn_blocking(move || {
-            let frame = fit_frame(
-                capturer.capture_frame()?,
-                negotiated.width,
-                negotiated.height,
-            )?;
-            if force {
-                encoder.request_keyframe();
+        if requested.has_changed().unwrap_or(false) {
+            let id = *requested.borrow_and_update();
+            if id != capturer.selected_display().id
+                && let Some(d) = capturer.displays().iter().find(|d| d.id == id).cloned()
+                && let Ok(params) =
+                    negotiate_session(&req, &host_caps, &expected_token, d.width, d.height)
+            {
+                let next_cfg = EncoderConfig {
+                    width: params.width,
+                    height: params.height,
+                    ..enc_cfg
+                };
+                let new_encoder = registry.encoder(profile, params.intra, next_cfg)?;
+                if capturer.select_display(id).is_ok() {
+                    negotiated = params;
+                    enc_cfg = next_cfg;
+                    encoder = new_encoder;
+                    geometry.send_replace((id, geometry_for(&d)));
+                    pli_flag.store(true, Ordering::Release);
+                    {
+                        let mut t = telemetry.lock();
+                        t.selected = id;
+                        t.width = negotiated.width;
+                        t.height = negotiated.height;
+                    }
+                    updates
+                        .send(ControlMessage::Displays {
+                            items: items.clone(),
+                            selected: id,
+                        })
+                        .await?;
+                }
             }
-            let encoded = encoder.encode(&frame)?;
-            Ok::<_, anyhow::Error>((capturer, encoder, encoded))
+        }
+        let force = pli_flag.swap(false, Ordering::AcqRel);
+        let active = activity.swap(false, Ordering::AcqRel);
+        let (cap, codec, output, new_gate) = tokio::task::spawn_blocking(move || {
+            let frame = capturer.capture_frame()?;
+            let output = if gate.transmit(Instant::now(), frame.changed, force || active) {
+                let frame = fit_frame(frame, enc_cfg.width, enc_cfg.height)?;
+                if force {
+                    encoder.request_keyframe();
+                }
+                let start = Instant::now();
+                encoder
+                    .encode(&frame)?
+                    .map(|e| (e, start.elapsed().as_secs_f32() * 1000.))
+            } else {
+                None
+            };
+            Ok::<_, anyhow::Error>((capturer, encoder, output, gate))
         })
         .await??;
         capturer = cap;
         encoder = codec;
-        if let Some(encoded) = encoded {
+        gate = new_gate;
+        if let Some((encoded, ms)) = output {
+            encode_ms = ms;
+            bytes += encoded.data.len();
             let header = VideoFrameHeader {
-                seq: encoded.seq,
+                seq,
                 timestamp_us: encoded.timestamp_us,
                 width: encoded.width,
                 height: encoded.height,
                 pixel_format: encoded.pixel_format,
-                codec: CodecKind::H264,
+                codec: encoded.codec,
                 is_keyframe: encoded.is_keyframe,
                 payload_len: encoded.data.len() as u32,
             };
             video_tx.send_frame(&header, &encoded.data).await?;
 
+            seq += 1;
             fps_frames += 1;
         }
         let elapsed = fps_window_start.elapsed();
@@ -430,27 +599,38 @@ async fn run_host_peer_loop(
             let fps = fps_frames as f32 / elapsed.as_secs_f32();
             let cstats = stats_handle.stats();
             let vstats = video_tx.stats();
+            if let Some(bps) = abr.sample(&cstats, vstats.frames_dropped_stale) {
+                enc_cfg.bitrate_bps = bps;
+                encoder.set_bitrate_bps(bps)?;
+                pli_flag.store(true, Ordering::Release);
+            }
+            let _ = updates.try_send(ControlMessage::VideoStats {
+                encode_ms,
+                dropped: vstats.frames_dropped_stale,
+            });
             {
                 let mut t = telemetry.lock();
                 t.fps = fps;
                 t.path_kind = cstats.path_kind;
                 t.rtt_ms = cstats.rtt_ms;
                 t.dropped_stale_frames = vstats.frames_dropped_stale;
+                t.sent_bytes = cstats.bytes;
+                t.encode_ms = encode_ms;
+                t.kbps = bytes as f32 * 0.008 / elapsed.as_secs_f32();
+                bytes = 0;
             }
             on_repaint();
             fps_frames = 0;
             fps_window_start = Instant::now();
         }
 
-        let spent = tick_start.elapsed();
-        if spent < frame_interval {
-            tokio::select! {
-                _ = shutdown_rx.changed() => break,
-                _ = tokio::time::sleep(frame_interval - spent) => {}
-            }
+        next += frame_interval;
+        next = next.max(tokio::time::Instant::now());
+        tokio::select! {
+        _=shutdown_rx.changed()=>break,
+        _=tokio::time::sleep_until(next)=>{}
         }
     }
-
     ctrl_task.shutdown().await;
     Ok(())
 }
@@ -471,7 +651,7 @@ pub fn start_client_session(
 
     let recovery_tx = control_tx.clone();
     let tel_clone = Arc::clone(&telemetry);
-    rt.spawn(async move {
+    let client_loop = async move {
         let ticket = match ConnectionTicket::decode_string(&opts.ticket) {
             Ok(t) => t,
             Err(e) => {
@@ -504,7 +684,10 @@ pub fn start_client_session(
             }
         };
 
-        let connected=tokio::select!{
+        let registry = tokio::task::spawn_blocking(|| Registry::probe(1280, 720))
+            .await
+            .unwrap_or_default();
+        let connected = tokio::select! {
             _=shutdown_rx.changed()=>{endpoint.close().await;return;}
             result=endpoint.connect_ticket(&ticket)=>result,
         };
@@ -530,24 +713,45 @@ pub fn start_client_session(
             protocol_version: PROTOCOL_VERSION,
             session_token: ticket.session_token,
             client_name: "remote-assist-client".to_string(),
-            capabilities: Capabilities::default_m1(),
+            capabilities: registry.capabilities(),
         };
-        if let Err(e) = ctrl_send.send(&ControlMessage::HandshakeReq(req)).await {
+        if let Err(e) = ctrl_send
+            .send(&ControlMessage::HandshakeReq(req.clone()))
+            .await
+        {
             tel_clone.lock().state = ConnectionState::Error(format!("handshake send: {e}"));
             on_repaint();
             endpoint.close().await;
             return;
         }
 
-        let response=tokio::select!{
+        let response = tokio::select! {
             _=shutdown_rx.changed()=>{endpoint.close().await;return;}
-            result=tokio::time::timeout(Duration::from_secs(10), ctrl_recv.recv())=>result,
+            result=tokio::time::timeout(Duration::from_secs(90), ctrl_recv.recv())=>result,
         };
         let resp = match response {
-            Ok(Ok(ControlMessage::HandshakeResp(r))) if r.accepted && r.protocol_version==PROTOCOL_VERSION && r.negotiated.as_ref().is_some_and(|n|n.codec==CodecKind::H264 && n.pixel_format==PixelFormat::Nv12) => r,
+            Ok(Ok(ControlMessage::HandshakeResp(r)))
+                if r.accepted
+                    && r.protocol_version == PROTOCOL_VERSION
+                    && r.negotiated.as_ref().is_some_and(|n| {
+                        n.width <= 3840
+                            && n.height <= 2160
+                            && negotiate_session(
+                                &req,
+                                &r.host_capabilities,
+                                &ticket.session_token,
+                                n.width,
+                                n.height,
+                            )
+                            .is_ok_and(|expected| expected == *n)
+                    }) =>
+            {
+                r
+            }
             Ok(Ok(ControlMessage::HandshakeResp(r))) => {
                 let reason = r.reject_reason.unwrap_or_else(|| "rejected".into());
-                tel_clone.lock().state = ConnectionState::Error(format!("handshake rejected: {reason}"));
+                tel_clone.lock().state =
+                    ConnectionState::Error(format!("handshake rejected: {reason}"));
                 on_repaint();
                 endpoint.close().await;
                 return;
@@ -561,11 +765,8 @@ pub fn start_client_session(
             }
         };
 
-        let color_space = resp
-            .negotiated
-            .as_ref()
-            .map_or(ColorSpace::Bt709Limited, |n| n.color_space);
-
+        let params = resp.negotiated.as_ref().expect("checked handshake").clone();
+        let profile = (params.codec, params.pixel_format);
         {
             let mut t = tel_clone.lock();
             t.state = ConnectionState::Connected;
@@ -573,6 +774,7 @@ pub fn start_client_session(
                 t.width = neg.width;
                 t.height = neg.height;
                 t.pixel_format = neg.pixel_format;
+                t.codec = neg.codec;
             }
         }
         on_repaint();
@@ -619,9 +821,22 @@ pub fn start_client_session(
 
         // Spawn incoming control reader (Pong RTT measurement)
         let tel_pong = Arc::clone(&tel_clone);
+        let repaint = on_repaint.clone();
         let recv_ctrl_task = tokio::spawn(async move {
             while let Ok(msg) = ctrl_recv.recv().await {
                 match msg {
+                    ControlMessage::Displays { items, selected } => {
+                        let mut t = tel_pong.lock();
+                        t.displays = items;
+                        t.selected = selected;
+                        drop(t);
+                        repaint();
+                    }
+                    ControlMessage::VideoStats { encode_ms, dropped } => {
+                        let mut t = tel_pong.lock();
+                        t.encode_ms = encode_ms;
+                        t.dropped_stale_frames = dropped;
+                    }
                     ControlMessage::Pong { sent_us, .. } => {
                         let now_us = u64::try_from(origin.elapsed().as_micros()).unwrap_or(0);
                         let rtt_ms = now_us.saturating_sub(sent_us) as f32 / 1000.0;
@@ -634,7 +849,11 @@ pub fn start_client_session(
         });
 
         // Video decode loop -> LatestFrameSlot (bounded len = 1, overwrite on new frame)
-        let mut decoder = match OpenH264Decoder::new(color_space) {
+        let decoder = match registry.decoder(
+            profile,
+            params.intra,
+            EncoderConfig::low_latency_default(params.width, params.height),
+        ) {
             Ok(d) => d,
             Err(e) => {
                 tel_clone.lock().state = ConnectionState::Error(format!("decoder init: {e}"));
@@ -647,87 +866,81 @@ pub fn start_client_session(
             }
         };
 
-        let mut fps_start = Instant::now();
-        let mut fps_count = 0u32;
-        let mut expected=None;
-        let mut last_pli=Instant::now();
-
+        let (queue, packets) = mpsc::channel::<remote_assist_transport::ReceivedVideoFrame>(2);
+        let metrics = tel_clone.clone();
+        let repaint = on_repaint.clone();
+        let worker = tokio::task::spawn_blocking(move || {
+            decode_loop(
+                packets,
+                decoder,
+                metrics,
+                latest_frame,
+                recovery_tx,
+                repaint,
+            )
+        });
+        let mut interval = tokio::time::interval(Duration::from_millis(500));
+        let mut start = Instant::now();
+        let mut frames = 0;
+        let mut bytes = 0;
         loop {
             let pkt = tokio::select! {
                 _ = shutdown_rx.changed() => break,
-                maybe_pkt = video_rx.recv() => {
-                    match maybe_pkt {
-                        Some(p) => p,
-                        None => break,
+                _ = interval.tick() => {
+                    let stats=stats_handle.stats();
+                    let elapsed=start.elapsed().as_secs_f32().max(0.001);
+                    {
+                        let mut t=tel_clone.lock();
+                        t.fps=frames as f32/elapsed;
+                        t.kbps=bytes as f32*0.008/elapsed;
+                        t.path_kind=stats.path_kind;
+                        if t.rtt_ms.is_none() { t.rtt_ms=stats.rtt_ms; }
                     }
-                }
-            };
-
-            if !pkt.header.is_keyframe && expected!=Some(pkt.header.seq) {
-                if expected.is_some() || last_pli.elapsed()>Duration::from_millis(500){
-                    let _=recovery_tx.send(ControlMessage::RequestKeyframe{reason:KeyframeReason::PacketLoss});
-                    last_pli=Instant::now();
-                }
-                expected=None;
-                continue;
-            }
-            expected=Some(pkt.header.seq.wrapping_add(1));
-            let encoded = remote_assist_codec::EncodedFrame {
-                seq: pkt.header.seq,
-                timestamp_us: pkt.header.timestamp_us,
-                width: pkt.header.width,
-                height: pkt.header.height,
-                codec: pkt.header.codec,
-                pixel_format: pkt.header.pixel_format,
-                is_keyframe: pkt.header.is_keyframe,
-                data: pkt.payload,
-            };
-
-            match decoder.decode(&encoded) {
-                Ok(Some(decoded)) => {
-                    let w = decoded.width;
-                    let h = decoded.height;
-                    let fmt = decoded.pixel_format;
-                    latest_frame.publish(decoded);
-                    fps_count += 1;
-
-                    let elapsed = fps_start.elapsed();
-                    if elapsed >= Duration::from_millis(500) {
-                        let fps = fps_count as f32 / elapsed.as_secs_f32();
-                        let cstats = stats_handle.stats();
-                        let mut t = tel_clone.lock();
-                        t.fps = fps;
-                        t.width = w;
-                        t.height = h;
-                        t.pixel_format = fmt;
-                        t.path_kind = cstats.path_kind;
-                        if t.rtt_ms.is_none() {
-                            t.rtt_ms = cstats.rtt_ms;
-                        }
-                        fps_count = 0;
-                        fps_start = Instant::now();
-                    }
+                    frames=0;
+                    bytes=0;
+                    start=Instant::now();
                     on_repaint();
+                    continue;
                 }
-                Ok(None) => {}
-                Err(e) => {
-                    tracing::debug!("decode error (requesting keyframe): {e}");
-                    expected=None;
-                    let _=recovery_tx.send(ControlMessage::RequestKeyframe{reason:KeyframeReason::DecoderRecovery});
-                    last_pli=Instant::now();
+                pkt = video_rx.recv() => pkt,
+            };
+            let Some(pkt) = pkt else { break };
+            let h = &pkt.header;
+            if (h.codec, h.pixel_format) != profile
+                || !(16..=3840).contains(&h.width)
+                || !(16..=2160).contains(&h.height)
+                || !h.width.is_multiple_of(2)
+                || !h.height.is_multiple_of(2)
+            {
+                break;
+            }
+            frames += 1;
+            bytes += pkt.payload.len();
+            match queue.try_send(pkt) {
+                Ok(()) => {}
+                Err(mpsc::error::TrySendError::Closed(_)) => break,
+                Err(mpsc::error::TrySendError::Full(p)) if p.header.is_keyframe => {
+                    if queue.send(p).await.is_err() {
+                        break;
+                    }
                 }
+                Err(_) => tel_clone.lock().skipped += 1,
             }
         }
-
+        drop(queue);
+        let _ = worker.await;
         if *shutdown_rx.borrow() {
-            let _=tokio::time::timeout(Duration::from_millis(250),send_task).await;
-        } else {send_task.abort();}
+            let _ = tokio::time::timeout(Duration::from_millis(250), send_task).await;
+        } else {
+            send_task.abort();
+        }
         recv_ctrl_task.abort();
         session.close(b"client closed");
         endpoint.close().await;
         tel_clone.lock().state = ConnectionState::Idle;
         on_repaint();
-    });
+    };
+    rt.spawn(client_loop);
 
     ActiveSession {
         telemetry,
@@ -736,7 +949,82 @@ pub fn start_client_session(
     }
 }
 
-// M1 native capture sources deliver BGRA. Respect the negotiated display size
+fn decode_loop(
+    mut packets: mpsc::Receiver<remote_assist_transport::ReceivedVideoFrame>,
+    mut decoder: Box<dyn remote_assist_codec::VideoDecoder>,
+    metrics: Arc<Mutex<SessionTelemetry>>,
+    latest_frame: LatestFrameSlot,
+    recovery_tx: mpsc::UnboundedSender<ControlMessage>,
+    repaint: Arc<dyn Fn() + Send + Sync>,
+) {
+    let mut expected = None;
+    let mut last_pli = Instant::now();
+    while let Some(pkt) = packets.blocking_recv() {
+        if !pkt.header.is_keyframe && expected != Some(pkt.header.seq) {
+            if expected.is_some() || last_pli.elapsed() > Duration::from_millis(500) {
+                let _ = recovery_tx.send(ControlMessage::RequestKeyframe {
+                    reason: KeyframeReason::PacketLoss,
+                });
+                last_pli = Instant::now();
+            }
+            expected = None;
+            continue;
+        }
+        expected = Some(pkt.header.seq.wrapping_add(1));
+        let encoded = remote_assist_codec::EncodedFrame {
+            seq: pkt.header.seq,
+            timestamp_us: pkt.header.timestamp_us,
+            width: pkt.header.width,
+            height: pkt.header.height,
+            codec: pkt.header.codec,
+            pixel_format: pkt.header.pixel_format,
+            is_keyframe: pkt.header.is_keyframe,
+            data: pkt.payload,
+        };
+
+        let started = Instant::now();
+        match decoder.decode(&encoded) {
+            Ok(Some(decoded)) => {
+                let w = decoded.width;
+                let h = decoded.height;
+                let fmt = decoded.pixel_format;
+                latest_frame.publish(decoded);
+                {
+                    let mut t = metrics.lock();
+                    t.decode_ms = started.elapsed().as_secs_f32() * 1000.;
+                    t.width = w;
+                    t.height = h;
+                    t.pixel_format = fmt;
+                }
+                repaint();
+            }
+            Ok(None) => {}
+            Err(e) => {
+                tracing::debug!("decode error (requesting keyframe): {e}");
+                expected = None;
+                let _ = recovery_tx.send(ControlMessage::RequestKeyframe {
+                    reason: KeyframeReason::DecoderRecovery,
+                });
+                last_pli = Instant::now();
+            }
+        }
+    }
+}
+fn geometry_for(d: &remote_assist_capture::DisplayInfo) -> DisplayGeometry {
+    let scale = if cfg!(target_os = "macos") {
+        d.scale_factor.max(1.)
+    } else {
+        1.
+    };
+    DisplayGeometry::new(
+        d.x,
+        d.y,
+        (d.width as f32 / scale).round() as u32,
+        (d.height as f32 / scale).round() as u32,
+    )
+}
+
+// Native capture sources deliver BGRA. Respect the negotiated display size
 // and the platform stride even when the encoder cannot consume either directly.
 fn fit_frame(
     mut f: remote_assist_capture::CapturedFrame,
@@ -766,7 +1054,7 @@ fn fit_frame(
     f.width = w;
     f.height = h;
     f.stride = stride;
-    f.data = scaled;
+    f.data = scaled.into();
     Ok(f)
 }
 
@@ -775,6 +1063,69 @@ mod tests {
     use super::*;
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 3)]
+    async fn idle_quic_bandwidth_and_input_wakeup() -> anyhow::Result<()> {
+        let rt = tokio::runtime::Handle::current();
+        let host = start_host_session(
+            &rt,
+            HostOptions {
+                relay: RelaySelection::Disabled,
+                force_synthetic: true,
+                static_pattern: true,
+                synthetic_width: 1280,
+                synthetic_height: 720,
+                target_fps: 60,
+                bitrate_kbps: 2000,
+            },
+            Arc::new(|| {}),
+        );
+        tokio::time::timeout(Duration::from_secs(15), async {
+            let ticket = loop {
+                if let Some(t) = host.snapshot().ticket {
+                    break t;
+                }
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            };
+            let slot = LatestFrameSlot::new();
+            let client = start_client_session(
+                &rt,
+                ClientOptions {
+                    ticket,
+                    relay: RelaySelection::Disabled,
+                },
+                slot.clone(),
+                Arc::new(|| {}),
+            );
+
+            while slot.generation() == 0 {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+            tokio::time::sleep(Duration::from_secs(2)).await;
+            let before = host.snapshot().sent_bytes;
+            assert!(before > 0);
+            let frames = slot.generation();
+            tokio::time::sleep(Duration::from_secs(3)).await;
+            let bits_per_sec = (host.snapshot().sent_bytes - before) * 8 / 3;
+            eprintln!(
+                "idle QUIC {bits_per_sec} bit/s, {} frames in 3 seconds",
+                slot.generation() - frames
+            );
+            assert!(bits_per_sec < 100_000);
+            assert_eq!(slot.generation(), frames);
+            client.send_input(InputEvent::MouseMove {
+                x: 0.5,
+                y: 0.5,
+                display_id: 0,
+            });
+            while slot.generation() == frames {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+            client.disconnect();
+            Ok::<(), anyhow::Error>(())
+        })
+        .await??;
+        Ok(())
+    }
+    #[tokio::test(flavor = "multi_thread", worker_threads = 3)]
     async fn host_client_handshake_video_ping_and_disconnect() -> anyhow::Result<()> {
         let rt = tokio::runtime::Handle::current();
         let host = start_host_session(
@@ -782,6 +1133,7 @@ mod tests {
             HostOptions {
                 relay: RelaySelection::Disabled,
                 force_synthetic: true,
+                static_pattern: false,
                 synthetic_width: 320,
                 synthetic_height: 180,
                 target_fps: 15,
@@ -815,6 +1167,12 @@ mod tests {
             let (_, frame) = slot.take_latest().expect("decoded frame");
             assert_eq!((frame.width, frame.height), (320, 180));
             assert_eq!(host.snapshot().state, ConnectionState::Connected);
+            assert_eq!(client.snapshot().displays.len(), 2);
+            client.select_display(1);
+            while client.snapshot().selected != 1 || client.snapshot().width != 180 {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+            assert_eq!(host.snapshot().selected, 1);
             client.send_input(InputEvent::Key {
                 code: remote_assist_protocol::PhysicalKey::ControlLeft,
                 pressed: true,

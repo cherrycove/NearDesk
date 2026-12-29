@@ -137,7 +137,7 @@ mod tests {
             [42u8; 16],
         );
         let encoded = ticket.encode_string().expect("encode ticket");
-        assert!(encoded.starts_with("ra1:"));
+        assert!(encoded.starts_with("ra2:"));
         let decoded = ConnectionTicket::decode_string(&encoded).expect("decode ticket");
         assert_eq!(ticket, decoded);
 
@@ -148,8 +148,8 @@ mod tests {
     #[test]
     fn handshake_negotiation_prefers_yuv444_and_falls_back_to_nv12() {
         let token = [9u8; 16];
-        let mut host = Capabilities::default_m1();
-        host.pixel_formats = vec![PixelFormat::Yuv444, PixelFormat::Nv12];
+        let mut host = Capabilities::software();
+        host.profiles = crate::handshake::PROFILES.to_vec();
         host.max_fps = 60;
 
         let req = HandshakeRequest {
@@ -157,8 +157,8 @@ mod tests {
             session_token: token,
             client_name: "macbook".to_string(),
             capabilities: Capabilities {
-                codecs: vec![CodecKind::H264],
-                pixel_formats: vec![PixelFormat::Nv12, PixelFormat::Yuv444],
+                avc_intra: false,
+                profiles: crate::handshake::PROFILES[1..].to_vec(),
                 max_width: 2560,
                 max_height: 1440,
                 max_fps: 60,
@@ -172,7 +172,10 @@ mod tests {
         assert_eq!(negotiated.height, 1440);
 
         // If host only supports NV12, falls back cleanly.
-        host.pixel_formats = vec![PixelFormat::Nv12];
+        assert_eq!(negotiated.codec, CodecKind::H264);
+        host.color_space = ColorSpace::Bt709Full;
+        assert!(negotiate_session(&req, &host, &token, 320, 180).is_err());
+        host = Capabilities::software();
         let negotiated_nv12 =
             negotiate_session(&req, &host, &token, 1920, 1080).expect("negotiate nv12");
         assert_eq!(negotiated_nv12.pixel_format, PixelFormat::Nv12);

@@ -23,58 +23,37 @@ pub fn bgra_to_i420_bt709(
     u_out.resize(c_len, 128);
     v_out.resize(c_len, 128);
 
-    // Compute Y plane for every pixel
-    for y in 0..height {
-        let row_bgra = y * width * 4;
-        let row_y = y * width;
-        for x in 0..width {
-            let p = row_bgra + x * 4;
-            let b = i32::from(bgra[p]);
-            let g = i32::from(bgra[p + 1]);
-            let r = i32::from(bgra[p + 2]);
-            // BT.709 limited range scaled by 256:
-            // Y = ((47*R + 157*G + 16*B + 128) >> 8) + 16
-            let y_val = ((47 * r + 157 * g + 16 * b + 128) >> 8) + 16;
-            y_out[row_y + x] = y_val.clamp(16, 235) as u8;
+    // Consume each pixel once. Round chroma after summing the whole 2x2 block.
+    for (cy, rows) in bgra.chunks_exact(width * 8).take(ch).enumerate() {
+        let (top, bottom) = rows.split_at(width * 4);
+        let (yt, yb) = y_out[cy * width * 2..].split_at_mut(width);
+        for (cx, (a, b)) in top.chunks_exact(8).zip(bottom.chunks_exact(8)).enumerate() {
+            let mut rgb = [0i32; 3];
+            for (pair, dst) in [(a, &mut yt[cx * 2..]), (b, &mut yb[cx * 2..])] {
+                for j in 0..2 {
+                    let [b, g, r] = [pair[j * 4], pair[j * 4 + 1], pair[j * 4 + 2]].map(i32::from);
+                    dst[j] = (((47 * r + 157 * g + 16 * b + 128) >> 8) + 16) as u8;
+                    rgb[0] += r;
+                    rgb[1] += g;
+                    rgb[2] += b;
+                }
+            }
+            let [r, g, b] = rgb;
+            u_out[cy * cw + cx] = (((-26 * r - 86 * g + 112 * b + 512) >> 10) + 128) as u8;
+            v_out[cy * cw + cx] = (((112 * r - 102 * g - 10 * b + 512) >> 10) + 128) as u8;
         }
     }
+}
 
-    // Compute 2x2 box-averaged chroma (U, V) planes
-    for cy in 0..ch {
-        let y0 = cy * 2;
-        let row0 = y0 * width * 4;
-        let row1 = (y0 + 1) * width * 4;
-        let c_row = cy * cw;
-        for cx in 0..cw {
-            let x0 = cx * 2 * 4;
-            let x1 = (cx * 2 + 1) * 4;
-            let b = (i32::from(bgra[row0 + x0])
-                + i32::from(bgra[row0 + x1])
-                + i32::from(bgra[row1 + x0])
-                + i32::from(bgra[row1 + x1])
-                + 2)
-                >> 2;
-            let g = (i32::from(bgra[row0 + x0 + 1])
-                + i32::from(bgra[row0 + x1 + 1])
-                + i32::from(bgra[row1 + x0 + 1])
-                + i32::from(bgra[row1 + x1 + 1])
-                + 2)
-                >> 2;
-            let r = (i32::from(bgra[row0 + x0 + 2])
-                + i32::from(bgra[row0 + x1 + 2])
-                + i32::from(bgra[row1 + x0 + 2])
-                + i32::from(bgra[row1 + x1 + 2])
-                + 2)
-                >> 2;
-
-            // BT.709 limited range chroma scaled by 256:
-            // U = ((-26*R - 87*G + 112*B + 128) >> 8) + 128
-            // V = ((112*R - 102*G - 10*B + 128) >> 8) + 128
-            let u_val = ((-26 * r - 87 * g + 112 * b + 128) >> 8) + 128;
-            let v_val = ((112 * r - 102 * g - 10 * b + 128) >> 8) + 128;
-            u_out[c_row + cx] = u_val.clamp(16, 240) as u8;
-            v_out[c_row + cx] = v_val.clamp(16, 240) as u8;
-        }
+#[test]
+fn neutral_gray() {
+    for x in 0..=255 {
+        let pixels = [x; 16];
+        let (mut y, mut u, mut v) = Default::default();
+        bgra_to_i420_bt709(&pixels, 2, 2, &mut y, &mut u, &mut v);
+        assert_eq!((u[0], v[0]), (128, 128));
+        let (_, u, v) = bgra_to_yuv444_bt709(&pixels, 2, 2);
+        assert_eq!((u[0], v[0]), (128, 128));
     }
 }
 
@@ -97,7 +76,7 @@ pub fn bgra_to_yuv444_bt709(
         let g = i32::from(bgra[p + 1]);
         let r = i32::from(bgra[p + 2]);
         y_out[i] = (((47 * r + 157 * g + 16 * b + 128) >> 8) + 16).clamp(16, 235) as u8;
-        u_out[i] = (((-26 * r - 87 * g + 112 * b + 128) >> 8) + 128).clamp(16, 240) as u8;
+        u_out[i] = (((-26 * r - 86 * g + 112 * b + 128) >> 8) + 128).clamp(16, 240) as u8;
         v_out[i] = (((112 * r - 102 * g - 10 * b + 128) >> 8) + 128).clamp(16, 240) as u8;
     }
 

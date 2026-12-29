@@ -12,7 +12,7 @@ use screencapturekit::prelude::*;
 use crate::{CaptureError, CapturedFrame, DisplayInfo, ScreenCapturer, quick_frame_hash};
 
 struct SharedLatestFrame {
-    data: Vec<u8>,
+    data: Arc<Vec<u8>>,
     width: u32,
     height: u32,
     stride: usize,
@@ -47,20 +47,23 @@ impl MacOsScreenCapturer {
         let displays: Vec<DisplayInfo> = sc_displays
             .iter()
             .enumerate()
-            .map(|(idx, d)| DisplayInfo {
-                id: d.display_id(),
-                name: format!(
-                    "macOS Display {} ({}x{})",
-                    d.display_id(),
-                    d.width(),
-                    d.height()
-                ),
-                width: d.width(),
-                height: d.height(),
-                x: d.frame().origin.x as i32,
-                y: d.frame().origin.y as i32,
-                scale_factor: 1.0,
-                is_primary: idx == 0,
+            .map(|(idx, d)| {
+                let factor = scale(d);
+                DisplayInfo {
+                    id: d.display_id(),
+                    name: format!(
+                        "macOS Display {} ({}x{})",
+                        d.display_id(),
+                        d.width(),
+                        d.height()
+                    ),
+                    width: (d.frame().size.width as f32 * factor).round() as u32,
+                    height: (d.frame().size.height as f32 * factor).round() as u32,
+                    x: d.frame().origin.x as i32,
+                    y: d.frame().origin.y as i32,
+                    scale_factor: factor,
+                    is_primary: idx == 0,
+                }
             })
             .collect();
 
@@ -80,18 +83,28 @@ impl MacOsScreenCapturer {
     }
 }
 
+fn scale(display: &SCDisplay) -> f32 {
+    SCContentFilter::create()
+        .with_display(display)
+        .with_excluding_windows(&[])
+        .build()
+        .map(|f| f.point_pixel_scale().max(1.))
+        .unwrap_or(1.)
+}
+
 fn start_sc_stream(
     display: &SCDisplay,
     latest: Arc<Mutex<Option<SharedLatestFrame>>>,
 ) -> Result<SCStream, CaptureError> {
-    let width = (display.width() & !1).max(2);
-    let height = (display.height() & !1).max(2);
-
     let filter = SCContentFilter::create()
         .with_display(display)
         .with_excluding_windows(&[])
         .build()
         .map_err(|e| CaptureError::Backend(format!("SCContentFilter build failed: {e:?}")))?;
+
+    let factor = filter.point_pixel_scale().max(1.);
+    let width = (((display.frame().size.width as f32 * factor).round() as u32) & !1).max(2);
+    let height = (((display.frame().size.height as f32 * factor).round() as u32) & !1).max(2);
 
     let config = SCStreamConfiguration::new()
         .with_width(width)
@@ -133,7 +146,7 @@ fn start_sc_stream(
                                 let seq_counter =
                                     slot.as_ref().map_or(1, |f| f.seq.wrapping_add(1));
                                 *slot = Some(SharedLatestFrame {
-                                    data: packed,
+                                    data: packed.into(),
                                     width: w,
                                     height: h,
                                     stride: row_bytes,
@@ -188,6 +201,8 @@ impl ScreenCapturer for MacOsScreenCapturer {
         let _ = self.stream.stop_capture();
         self.stream = stream;
         self.latest = latest;
+        self.last_seq = 0;
+        self.last_hash = None;
         self.selected_idx = idx;
         Ok(())
     }
@@ -197,10 +212,14 @@ impl ScreenCapturer for MacOsScreenCapturer {
         loop {
             if let Ok(guard) = self.latest.lock() {
                 if let Some(ref frame) = *guard {
-                    let changed = frame.seq != self.last_seq
-                        || self.last_hash != Some(quick_frame_hash(&frame.data));
+                    let hash = if self.last_seq == frame.seq {
+                        self.last_hash.unwrap_or_default()
+                    } else {
+                        quick_frame_hash(&frame.data)
+                    };
+                    let changed = self.last_hash != Some(hash);
                     self.last_seq = frame.seq;
-                    self.last_hash = Some(quick_frame_hash(&frame.data));
+                    self.last_hash = Some(hash);
                     let timestamp_us =
                         u64::try_from(self.start.elapsed().as_micros()).unwrap_or(u64::MAX);
                     return Ok(CapturedFrame {
