@@ -1,0 +1,20 @@
+# Production / VPS iroh-relay configuration with TLS (Let's Encrypt or custom certs).
+# Place your fullchain.pem / privkey.pem in ./certs/ or switch cert_mode = "LetsEncrypt".
+
+enable_relay = true
+http_bind_addr = "0.0.0.0:80"
+enable_metrics = false
+enable_quic_addr_discovery = true
+
+[tls]
+https_bind_addr = "0.0.0.0:443"
+quic_bind_addr = "0.0.0.0:7842"
+cert_mode = "Manual"
+cert_dir = "/data"
+manual_cert_path = "/certs/fullchain.pem"
+manual_key_path = "/certs/privkey.pem"
+# For automatic Let's Encrypt on a public VPS domain, replace cert_mode and both manual paths with:
+# cert_mode = "LetsEncrypt"
+# hostname = "relay.example.com"
+# contact = "admin@example.com"
+# prod_tls = true

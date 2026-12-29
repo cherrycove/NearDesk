@@ -1,0 +1,30 @@
+services:
+  iroh-relay-dev:
+    build: .
+    image: remote-assist-iroh-relay:1.7.0
+    pull_policy: build
+    container_name: remote-assist-iroh-relay-dev
+    restart: unless-stopped
+    command: ["--dev", "--config-path", "/etc/iroh-relay/relay.dev.toml"]
+    ports:
+      - "3340:3340"
+    volumes:
+      - ./relay.dev.toml:/etc/iroh-relay/relay.dev.toml:ro
+    profiles: ["dev"]
+
+  iroh-relay-prod:
+    build: .
+    image: remote-assist-iroh-relay:1.7.0
+    pull_policy: build
+    container_name: remote-assist-iroh-relay-prod
+    restart: unless-stopped
+    command: ["--config-path", "/etc/iroh-relay/relay.prod.toml"]
+    ports:
+      - "80:80"
+      - "443:443"
+      - "7842:7842/udp"
+    volumes:
+      - ./relay.prod.toml:/etc/iroh-relay/relay.prod.toml:ro
+      - ./certs:/certs:ro
+      - ./data:/data
+    profiles: ["prod"]

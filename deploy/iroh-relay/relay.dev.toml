@@ -1,0 +1,7 @@
+# Local / LAN development iroh-relay configuration (HTTP, no public TLS cert required).
+# Clients connect with: --relay-url http://127.0.0.1:3340 (or http://<LAN_IP>:3340)
+
+enable_relay = true
+http_bind_addr = "0.0.0.0:3340"
+enable_metrics = false
+enable_quic_addr_discovery = false
