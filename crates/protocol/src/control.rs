@@ -135,6 +135,7 @@ pub enum KeyframeReason {
 /// Messages carried on the reliable bidirectional control QUIC stream.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub enum ControlMessage {
+    UseSoftware,
     Displays {
         items: Vec<(u32, String)>,
         selected: u32,

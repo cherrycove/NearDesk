@@ -157,7 +157,6 @@ mod tests {
             session_token: token,
             client_name: "macbook".to_string(),
             capabilities: Capabilities {
-                avc_intra: false,
                 profiles: crate::handshake::PROFILES[1..].to_vec(),
                 max_width: 2560,
                 max_height: 1440,

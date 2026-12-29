@@ -229,18 +229,43 @@ impl eframe::App for Desktop {
                 ui.strong(t.state.to_string());
                 if t.state == session::ConnectionState::Connected {
                     self.render.tick();
-let rtt=t.rtt_ms.map_or_else(||"n/a".into(),|x|format!("{x:.1} ms"));
-ui.label(format!("{}  RTT {}  {} {:.1} fps  {:.0} kbps  {}×{} {} {}  enc {:.1} ms  stale {}",
-t.path_kind,rtt,if t.ticket.is_some(){"TX"}else{"RX"},t.fps,t.kbps,t.width,t.height,t.codec,t.pixel_format,t.encode_ms,t.dropped_stale_frames));
-if t.ticket.is_none(){
-ui.label(format!("dec {:.1} ms  render {:.1} fps  upload+submit {:.2} ms  skipped {}  overwritten {}",t.decode_ms,self.render.fps,self.render.ms,t.skipped,self.latest.overwritten_count()));
-}
-for (id,label) in &t.displays{
-if ui.selectable_label(t.selected==*id,label).clicked() && t.ticket.is_none() && *id!=t.selected{
-active.send_input(remote_assist_protocol::InputEvent::ReleaseAllModifiers);
-active.select_display(*id);
-}
-}
+                    let rtt = t
+                        .rtt_ms
+                        .map_or_else(|| "n/a".into(), |x| format!("{x:.1} ms"));
+                    let role = if t.ticket.is_some() { "TX" } else { "RX" };
+                    ui.label(format!("{} RTT {rtt}", t.path_kind));
+                    ui.label(format!("{role} {:.1} fps  {:.0} kbps", t.fps, t.kbps));
+                    ui.label(format!(
+                        "{}×{} {} {}",
+                        t.width, t.height, t.codec, t.pixel_format
+                    ));
+                    ui.label(format!(
+                        "enc {:.1} ms  stale {}",
+                        t.encode_ms, t.dropped_stale_frames
+                    ));
+                    if t.ticket.is_none() {
+                        ui.label(format!(
+                            "dec {:.1} ms  render {:.1} fps",
+                            t.decode_ms, self.render.fps
+                        ));
+                        ui.label(format!("upload+submit {:.2} ms", self.render.ms));
+                        ui.label(format!(
+                            "skipped {}  overwritten {}",
+                            t.skipped,
+                            self.latest.overwritten_count()
+                        ));
+                    }
+                    for (id, label) in &t.displays {
+                        if ui.selectable_label(t.selected == *id, label).clicked()
+                            && t.ticket.is_none()
+                            && *id != t.selected
+                        {
+                            active.send_input(
+                                remote_assist_protocol::InputEvent::ReleaseAllModifiers,
+                            );
+                            active.select_display(*id);
+                        }
+                    }
                     if t.ticket.is_none() && ui.button("Request Keyframe").clicked() {
                         active.request_keyframe(KeyframeReason::Manual);
                     }

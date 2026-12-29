@@ -173,8 +173,8 @@ pub fn start_host_session(
 
         let transport_cfg = TransportConfig {
             relay: opts.relay.clone(),
-            max_inflight_video_streams: 2,
-            video_frame_timeout: Duration::from_millis(150),
+            max_inflight_video_streams: 16,
+            video_frame_timeout: Duration::from_millis(500),
         };
 
         let endpoint = match TransportEndpoint::bind(transport_cfg).await {
@@ -233,7 +233,6 @@ pub fn start_host_session(
             {
                 tracing::warn!("host peer session ended: {e}");
                 if e.is::<remote_assist_capture::CaptureError>()
-                    || e.is::<remote_assist_codec::CodecError>()
                     || e.is::<remote_assist_input::InputError>()
                 {
                     let mut t = tel_clone.lock();
@@ -397,6 +396,8 @@ async fn run_host_peer_loop(
     };
 
     // 3. Spawn control message receiver loop (input + ping-pong + PLI)
+    let software = Arc::new(AtomicBool::new(false));
+    let remote_switch = software.clone();
     let pli_flag = Arc::new(AtomicBool::new(true));
     let peer_disconnected = Arc::new(AtomicBool::new(false));
 
@@ -427,6 +428,10 @@ async fn run_host_peer_loop(
             };
 
             match msg {
+                ControlMessage::UseSoftware => {
+                    remote_switch.store(true, Ordering::Release);
+                    pli_clone.store(true, Ordering::Release);
+                }
                 ControlMessage::SelectDisplay(id) => {
                     switch.send_replace(id);
                 }
@@ -500,9 +505,12 @@ async fn run_host_peer_loop(
     enc_cfg.target_fps = negotiated.target_fps;
     enc_cfg.bitrate_bps = opts.bitrate_kbps.saturating_mul(1000).max(500_000);
     enc_cfg.pixel_format = negotiated.pixel_format;
-    let profile = (negotiated.codec, negotiated.pixel_format);
-    let mut encoder = registry.encoder(profile, negotiated.intra, enc_cfg)?;
+    let mut profile = (negotiated.codec, negotiated.pixel_format);
+    let mut software_active = false;
+    let mut encoder = registry.encoder(profile, enc_cfg)?;
     let mut gate = Activity::default();
+    let mut window = remote_assist_transport::video::AckWindow::default();
+    let mut bitrate = None;
     let mut abr = Abr::new(enc_cfg.bitrate_bps);
     let mut seq = 0;
     let mut bytes = 0usize;
@@ -532,7 +540,29 @@ async fn run_host_peer_loop(
                     height: params.height,
                     ..enc_cfg
                 };
-                let new_encoder = registry.encoder(profile, params.intra, next_cfg)?;
+                let factory = if software_active {
+                    Registry::default()
+                } else {
+                    registry.clone()
+                };
+                // Preflight the actual target dimensions before touching the old capture.
+                let result = tokio::task::spawn_blocking(move || {
+                    let mut candidate = factory.encoder(profile, next_cfg)?;
+                    let mut test = remote_assist_capture::SyntheticCapturer::new(
+                        next_cfg.width,
+                        next_cfg.height,
+                    );
+                    let f = remote_assist_capture::ScreenCapturer::capture_frame(&mut test)?;
+                    anyhow::ensure!(candidate.encode(&f)?.is_some(), "empty switch probe");
+                    factory
+                        .encoder(profile, next_cfg)
+                        .map_err(anyhow::Error::from)
+                })
+                .await?;
+                let Ok(new_encoder) = result else {
+                    tracing::warn!(id, "display encoder probe failed; keeping old display");
+                    continue;
+                };
                 if capturer.select_display(id).is_ok() {
                     negotiated = params;
                     enc_cfg = next_cfg;
@@ -556,26 +586,45 @@ async fn run_host_peer_loop(
         }
         let force = pli_flag.swap(false, Ordering::AcqRel);
         let active = activity.swap(false, Ordering::AcqRel);
-        let (cap, codec, output, new_gate) = tokio::task::spawn_blocking(move || {
+        let adjustment = bitrate.take();
+        let downgrade = software.load(Ordering::Acquire) && !software_active;
+        let (cap, codec, output, new_gate, downgraded) = tokio::task::spawn_blocking(move || {
+            if let Some(bps) = adjustment {
+                encoder.set_bitrate_bps(bps)?;
+            }
             let frame = capturer.capture_frame()?;
-            let output = if gate.transmit(Instant::now(), frame.changed, force || active) {
-                let frame = fit_frame(frame, enc_cfg.width, enc_cfg.height)?;
-                if force {
-                    encoder.request_keyframe();
-                }
-                let start = Instant::now();
-                encoder
-                    .encode(&frame)?
-                    .map(|e| (e, start.elapsed().as_secs_f32() * 1000.))
-            } else {
-                None
-            };
-            Ok::<_, anyhow::Error>((capturer, encoder, output, gate))
+            let output =
+                if gate.transmit(Instant::now(), frame.changed, force || active || downgrade) {
+                    let frame = fit_frame(frame, enc_cfg.width, enc_cfg.height)?;
+                    if force {
+                        encoder.request_keyframe();
+                    }
+                    let start = Instant::now();
+                    let result = encode_with_fallback(
+                        &mut encoder,
+                        &frame,
+                        enc_cfg,
+                        downgrade,
+                        &mut software_active,
+                    )?;
+                    result.map(|e| (e, start.elapsed().as_secs_f32() * 1000.))
+                } else {
+                    None
+                };
+            Ok::<_, anyhow::Error>((capturer, encoder, output, gate, software_active))
         })
         .await??;
         capturer = cap;
         encoder = codec;
         gate = new_gate;
+        if downgraded && !software_active {
+            software_active = true;
+            profile = SOFTWARE;
+            enc_cfg.pixel_format = profile.1;
+            let mut t = telemetry.lock();
+            t.codec = profile.0;
+            t.pixel_format = profile.1;
+        }
         if let Some((encoded, ms)) = output {
             encode_ms = ms;
             bytes += encoded.data.len();
@@ -589,6 +638,8 @@ async fn run_host_peer_loop(
                 is_keyframe: encoded.is_keyframe,
                 payload_len: encoded.data.len() as u32,
             };
+            window.update(stats_handle.stats().rtt_ms, frame_interval);
+            video_tx.tune(window);
             video_tx.send_frame(&header, &encoded.data).await?;
 
             seq += 1;
@@ -601,13 +652,15 @@ async fn run_host_peer_loop(
             let vstats = video_tx.stats();
             if let Some(bps) = abr.sample(&cstats, vstats.frames_dropped_stale) {
                 enc_cfg.bitrate_bps = bps;
-                encoder.set_bitrate_bps(bps)?;
+                bitrate = Some(bps);
                 pli_flag.store(true, Ordering::Release);
             }
-            let _ = updates.try_send(ControlMessage::VideoStats {
-                encode_ms,
-                dropped: vstats.frames_dropped_stale,
-            });
+            if fps_frames > 0 {
+                let _ = updates.try_send(ControlMessage::VideoStats {
+                    encode_ms,
+                    dropped: vstats.frames_dropped_stale,
+                });
+            }
             {
                 let mut t = telemetry.lock();
                 t.fps = fps;
@@ -671,8 +724,8 @@ pub fn start_client_session(
 
         let transport_cfg = TransportConfig {
             relay,
-            max_inflight_video_streams: 2,
-            video_frame_timeout: Duration::from_millis(150),
+            max_inflight_video_streams: 16,
+            video_frame_timeout: Duration::from_millis(500),
         };
 
         let endpoint = match TransportEndpoint::bind(transport_cfg).await {
@@ -766,7 +819,7 @@ pub fn start_client_session(
         };
 
         let params = resp.negotiated.as_ref().expect("checked handshake").clone();
-        let profile = (params.codec, params.pixel_format);
+        let mut profile = (params.codec, params.pixel_format);
         {
             let mut t = tel_clone.lock();
             t.state = ConnectionState::Connected;
@@ -779,12 +832,7 @@ pub fn start_client_session(
         }
         on_repaint();
 
-        let _ = ctrl_send
-            .send(&ControlMessage::RequestKeyframe {
-                reason: KeyframeReason::Initial,
-            })
-            .await;
-
+        // Host starts with an IDR. A second initial PLI would restart the encoder.
         let stats_handle = session.stats_handle();
         let mut video_rx = session.video_receiver();
         let origin = Instant::now();
@@ -851,7 +899,6 @@ pub fn start_client_session(
         // Video decode loop -> LatestFrameSlot (bounded len = 1, overwrite on new frame)
         let decoder = match registry.decoder(
             profile,
-            params.intra,
             EncoderConfig::low_latency_default(params.width, params.height),
         ) {
             Ok(d) => d,
@@ -906,7 +953,10 @@ pub fn start_client_session(
             };
             let Some(pkt) = pkt else { break };
             let h = &pkt.header;
-            if (h.codec, h.pixel_format) != profile
+            if h.is_keyframe && (h.codec, h.pixel_format) == SOFTWARE {
+                profile = SOFTWARE;
+            }
+            if ((h.codec, h.pixel_format) != profile && (h.codec, h.pixel_format) != SOFTWARE)
                 || !(16..=3840).contains(&h.width)
                 || !(16..=2160).contains(&h.height)
                 || !h.width.is_multiple_of(2)
@@ -949,6 +999,27 @@ pub fn start_client_session(
     }
 }
 
+fn encode_with_fallback(
+    encoder: &mut Box<dyn remote_assist_codec::VideoEncoder>,
+    frame: &remote_assist_capture::CapturedFrame,
+    mut cfg: EncoderConfig,
+    downgrade: bool,
+    software_active: &mut bool,
+) -> Result<Option<remote_assist_codec::EncodedFrame>, remote_assist_codec::CodecError> {
+    if !downgrade {
+        match encoder.encode(frame) {
+            Ok(packet) => return Ok(packet),
+            Err(error) if *software_active => return Err(error),
+            Err(error) => tracing::warn!("encoder failed, switching to OpenH264: {error}"),
+        }
+    }
+    cfg.pixel_format = PixelFormat::Nv12;
+    *encoder = Registry::default().encoder(SOFTWARE, cfg)?;
+    *software_active = true;
+    encoder.encode(frame)
+}
+
+const SOFTWARE: (CodecKind, PixelFormat) = (CodecKind::H264, PixelFormat::Nv12);
 fn decode_loop(
     mut packets: mpsc::Receiver<remote_assist_transport::ReceivedVideoFrame>,
     mut decoder: Box<dyn remote_assist_codec::VideoDecoder>,
@@ -957,20 +1028,43 @@ fn decode_loop(
     recovery_tx: mpsc::UnboundedSender<ControlMessage>,
     repaint: Arc<dyn Fn() + Send + Sync>,
 ) {
-    let mut expected = None;
-    let mut last_pli = Instant::now();
+    let mut order = crate::flow::FrameOrder::default();
+    let mut fallback = false;
     while let Some(pkt) = packets.blocking_recv() {
-        if !pkt.header.is_keyframe && expected != Some(pkt.header.seq) {
-            if expected.is_some() || last_pli.elapsed() > Duration::from_millis(500) {
+        let profile = (pkt.header.codec, pkt.header.pixel_format);
+        if profile == SOFTWARE
+            && pkt.header.is_keyframe
+            && !fallback
+            && (decoder.codec_kind() != profile.0 || metrics.lock().pixel_format != profile.1)
+        {
+            let Ok(sw) = Registry::default().decoder(
+                SOFTWARE,
+                EncoderConfig::low_latency_default(pkt.header.width, pkt.header.height),
+            ) else {
+                break;
+            };
+            decoder = sw;
+            fallback = true;
+        }
+        if profile == SOFTWARE && !pkt.header.is_keyframe && decoder.codec_kind() != profile.0 {
+            if order.request(Instant::now()) {
                 let _ = recovery_tx.send(ControlMessage::RequestKeyframe {
                     reason: KeyframeReason::PacketLoss,
                 });
-                last_pli = Instant::now();
             }
-            expected = None;
             continue;
         }
-        expected = Some(pkt.header.seq.wrapping_add(1));
+        if fallback && profile != SOFTWARE {
+            continue;
+        }
+        if !order.accept(pkt.header.seq, pkt.header.is_keyframe) {
+            if order.request(Instant::now()) {
+                let _ = recovery_tx.send(ControlMessage::RequestKeyframe {
+                    reason: KeyframeReason::PacketLoss,
+                });
+            }
+            continue;
+        }
         let encoded = remote_assist_codec::EncodedFrame {
             seq: pkt.header.seq,
             timestamp_us: pkt.header.timestamp_us,
@@ -991,6 +1085,7 @@ fn decode_loop(
                 latest_frame.publish(decoded);
                 {
                     let mut t = metrics.lock();
+                    t.codec = profile.0;
                     t.decode_ms = started.elapsed().as_secs_f32() * 1000.;
                     t.width = w;
                     t.height = h;
@@ -1001,11 +1096,22 @@ fn decode_loop(
             Ok(None) => {}
             Err(e) => {
                 tracing::debug!("decode error (requesting keyframe): {e}");
-                expected = None;
-                let _ = recovery_tx.send(ControlMessage::RequestKeyframe {
-                    reason: KeyframeReason::DecoderRecovery,
-                });
-                last_pli = Instant::now();
+                if !fallback {
+                    let Ok(sw) = Registry::default().decoder(
+                        SOFTWARE,
+                        EncoderConfig::low_latency_default(encoded.width, encoded.height),
+                    ) else {
+                        break;
+                    };
+                    decoder = sw;
+                    fallback = true;
+                    let _ = order.request(Instant::now());
+                    let _ = recovery_tx.send(ControlMessage::UseSoftware);
+                } else if order.request(Instant::now()) {
+                    let _ = recovery_tx.send(ControlMessage::RequestKeyframe {
+                        reason: KeyframeReason::DecoderRecovery,
+                    });
+                }
             }
         }
     }
@@ -1061,6 +1167,29 @@ fn fit_frame(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn encoder_failure_retries_same_capture_as_software_idr() -> anyhow::Result<()> {
+        use remote_assist_capture::{ScreenCapturer, SyntheticCapturer};
+        let mut frame = SyntheticCapturer::new(320, 180).capture_frame()?;
+        frame.timestamp_us = 9876;
+        // A stale encoder with the old dimensions deterministically fails.
+        let mut encoder =
+            Registry::default().encoder(SOFTWARE, EncoderConfig::low_latency_default(640, 360))?;
+        let mut active = false;
+        let packet = encode_with_fallback(
+            &mut encoder,
+            &frame,
+            EncoderConfig::low_latency_default(320, 180),
+            false,
+            &mut active,
+        )?
+        .unwrap();
+        assert!(active && packet.is_keyframe);
+        assert_eq!((packet.codec, packet.pixel_format), SOFTWARE);
+        assert_eq!(packet.timestamp_us, frame.timestamp_us);
+        Ok(())
+    }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 3)]
     async fn idle_quic_bandwidth_and_input_wakeup() -> anyhow::Result<()> {
@@ -1168,11 +1297,26 @@ mod tests {
             assert_eq!((frame.width, frame.height), (320, 180));
             assert_eq!(host.snapshot().state, ConnectionState::Connected);
             assert_eq!(client.snapshot().displays.len(), 2);
+            client.select_display(999);
+            tokio::time::sleep(Duration::from_millis(50)).await;
+            assert_eq!(host.snapshot().selected, 0);
             client.select_display(1);
             while client.snapshot().selected != 1 || client.snapshot().width != 180 {
                 tokio::time::sleep(Duration::from_millis(10)).await;
             }
             assert_eq!(host.snapshot().selected, 1);
+            let before = slot.generation();
+            client
+                .control_tx
+                .as_ref()
+                .unwrap()
+                .send(ControlMessage::UseSoftware)?;
+            while client.snapshot().codec != CodecKind::H264
+                || client.snapshot().pixel_format != PixelFormat::Nv12
+                || slot.generation() == before
+            {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
             client.send_input(InputEvent::Key {
                 code: remote_assist_protocol::PhysicalKey::ControlLeft,
                 pressed: true,

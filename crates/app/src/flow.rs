@@ -129,3 +129,100 @@ mod tests {
         assert!(changes[1].0 >= 16 && changes[1].1 > changes[0].1);
     }
 }
+
+/// A gap invalidates the reference chain until a new random-access unit.
+#[derive(Default)]
+pub struct FrameOrder {
+    next: Option<u64>,
+    last_request: Option<Instant>,
+}
+impl FrameOrder {
+    pub fn accept(&mut self, seq: u64, key: bool) -> bool {
+        if key || self.next == Some(seq) {
+            self.next = Some(seq.wrapping_add(1));
+            true
+        } else {
+            self.next = None;
+            false
+        }
+    }
+    pub fn request(&mut self, now: Instant) -> bool {
+        self.next = None;
+        if self
+            .last_request
+            .is_some_and(|t| now.duration_since(t) < Duration::from_millis(500))
+        {
+            return false;
+        }
+        self.last_request = Some(now);
+        true
+    }
+}
+
+#[test]
+fn delayed_fin_ack_at_sixty_hz() {
+    use remote_assist_transport::{
+        ConnectionPathKind,
+        video::{AckWindow, admission},
+    };
+    for rtt in [50u64, 100] {
+        let mut window = AckWindow::default();
+        let mut abr = Abr::new(4_000_000);
+        let period = Duration::from_secs_f64(1. / 60.);
+        let mut pending = std::collections::VecDeque::<(Duration, bool)>::new();
+        let mut stale = 0;
+        let mut pli = 0;
+        let mut order = FrameOrder::default();
+        let origin = Instant::now();
+        for i in 0..1200u32 {
+            let now = period * i;
+            let sample = (i >= 10).then_some(rtt as f32);
+            window.update(sample, period);
+            while pending.front().is_some_and(|(at, _)| *at <= now) {
+                pending.pop_front();
+            }
+            let key = i % 120 == 0;
+            let ack = Duration::from_millis(rtt + 25);
+            if ack > window.timeout
+                || admission(window.limit, pending.iter().map(|p| p.1), key).is_some()
+            {
+                stale += 1;
+            } else {
+                pending.push_back((now + ack, key));
+                if !order.accept(i.into(), key) && order.request(origin + now) {
+                    pli += 1;
+                }
+            }
+            if i % 30 == 29 {
+                let stats = ConnectionStats {
+                    sent: u64::from(i) * 10,
+                    lost: 0,
+                    bytes: 0,
+                    rtt_ms: sample,
+                    path_kind: ConnectionPathKind::Relay,
+                };
+                assert_eq!(abr.sample(&stats, stale), None);
+            }
+        }
+        assert_eq!(window.limit, if rtt == 50 { 7 } else { 10 });
+        assert_eq!(window.timeout, Duration::from_millis(3 * rtt));
+        assert_eq!((stale, pli, abr.current), (0, 0, 4_000_000));
+        assert_eq!(
+            admission(window.limit, (0..window.limit).map(|i| i == 0), false),
+            Some(Some(1))
+        );
+    }
+}
+
+#[test]
+fn packet_loss_limits_pli_until_idr() {
+    let mut order = FrameOrder::default();
+    let now = Instant::now();
+    assert!(order.accept(0, true));
+    assert!(!order.accept(2, false));
+    assert!(order.request(now));
+    assert!(!order.accept(3, false));
+    assert!(!order.request(now + Duration::from_millis(16)));
+    assert!(order.accept(4, true));
+    assert!(order.accept(5, false));
+}

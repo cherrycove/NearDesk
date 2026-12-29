@@ -59,7 +59,7 @@ cargo run --release -p remote-assist-app -- --headless-loopback-bench --frames 6
 
 ## M2 使用说明
 
-- 两端使用相同版本。控制协议及 ALPN 已升级，M1 票据无法复用。顶部状态栏可切换显示器，查看接收帧率、渲染提交帧率、码率、丢帧及覆盖数。
+- 两端使用相同版本。控制协议及 ALPN 已升级，M1 和旧 M2 构建无法与当前版本互通。顶部状态栏可切换显示器，查看接收帧率、渲染提交帧率、码率、丢帧及覆盖数。
 - OpenH264 默认启用四线程流畅模式。可用 `RA_OPENH264=screen` 切换编码策略，用 `RA_THREADS=2` 调节线程数。无变化时停止发送视频，输入或变化会恢复发送。
-- 硬件编解码与 Wayland 分别由 `hwcodec` 和 `wayland-pipewire` 启用。参阅 [M2 配置与验证](docs/M2-VALIDATION.md) 了解运行时依赖、硬件探测和逐帧 FFmpeg 的性能限制。
+- 硬件编解码与 Wayland 分别由 `hwcodec` 和 `wayland-pipewire` 启用。参阅 [M2 配置与验证](docs/M2-VALIDATION.md) 了解运行时依赖、硬件探测和持久 FFmpeg 的冷启动与稳态性能。
 - [M1 验收记录](docs/M1-VALIDATION.md) 和 [M1 联调步骤](docs/M1-SETUP.md) 保留作历史参考。

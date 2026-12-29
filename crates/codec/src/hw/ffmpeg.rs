@@ -1,9 +1,10 @@
 use super::*;
-use crate::{DecodedFrame, EncodedFrame, color};
+use crate::{DecodedFrame, EncodedFrame};
 use remote_assist_capture::CapturedFrame;
 use std::{
-    io::{Read, Write},
+    io::{BufRead, BufReader, Read, Write},
     process::{Command, Stdio},
+    sync::mpsc,
     time::{Duration, Instant},
 };
 
@@ -55,11 +56,88 @@ fn run(mut cmd: Command, bytes: &[u8], limit: usize) -> Option<Vec<u8>> {
     })
 }
 
+// One bounded worker per child. The caller can kill a hung child even if
+// its stdin or stdout blocks. FFmpeg's framecrc tee reports one packet size
+// per access unit before the elementary stream is flushed to stdout.
+struct Pipe {
+    child: std::process::Child,
+    tx: mpsc::SyncSender<std::sync::Arc<Vec<u8>>>,
+    rx: mpsc::Receiver<Vec<u8>>,
+}
+impl Drop for Pipe {
+    fn drop(&mut self) {
+        let _ = self.child.kill();
+        let _ = self.child.wait();
+    }
+}
+impl Pipe {
+    fn start(mut cmd: Command, decoded_size: Option<usize>) -> Option<Self> {
+        let mut child = cmd
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(if decoded_size.is_some() {
+                Stdio::null()
+            } else {
+                Stdio::piped()
+            })
+            .spawn()
+            .ok()?;
+        let mut input = child.stdin.take()?;
+        let mut output = child.stdout.take()?;
+        let mut meta = child.stderr.take().map(BufReader::new);
+        let (tx, requests) = mpsc::sync_channel::<std::sync::Arc<Vec<u8>>>(1);
+        let (results, rx) = mpsc::sync_channel(1);
+        std::thread::spawn(move || -> Option<()> {
+            for bytes in requests {
+                input.write_all(&bytes).ok()?;
+                drop(bytes);
+                let size = if let Some(lines) = meta.as_mut() {
+                    loop {
+                        let mut line = String::new();
+                        if lines.read_line(&mut line).ok()? == 0 {
+                            return None;
+                        }
+                        if line.starts_with('#') {
+                            continue;
+                        }
+                        let n = line.split(',').nth(4)?.trim().parse::<usize>().ok()?;
+                        if !(1..=remote_assist_protocol::MAX_VIDEO_FRAME_BYTES).contains(&n) {
+                            return None;
+                        }
+                        break n;
+                    }
+                } else {
+                    decoded_size?
+                };
+                let mut packet = vec![0; size];
+                output.read_exact(&mut packet).ok()?;
+                results.send(packet).ok()?;
+            }
+            Some(())
+        });
+        Some(Self { child, tx, rx })
+    }
+    fn exchange(&self, bytes: std::sync::Arc<Vec<u8>>) -> Option<Vec<u8>> {
+        self.tx.try_send(bytes).ok()?;
+        self.rx.recv_timeout(Duration::from_secs(4)).ok()
+    }
+}
+
+fn random_access(data: &[u8], kind: CodecKind) -> bool {
+    data.windows(4).any(|w| {
+        w[..3] == [0, 0, 1]
+            && match kind {
+                CodecKind::H264 => w[3] & 31 == 5,
+                CodecKind::Hevc => matches!((w[3] >> 1) & 63, 16..=21),
+            }
+    })
+}
 pub(super) struct Codec {
     profile: Profile,
     device: Device,
     cfg: EncoderConfig,
     seq: u64,
+    pipe: Option<Pipe>,
 }
 impl Codec {
     pub(super) fn new(profile: Profile, device: Device, cfg: EncoderConfig) -> Self {
@@ -68,6 +146,7 @@ impl Codec {
             device,
             cfg,
             seq: 0,
+            pipe: None,
         }
     }
     fn format(&self) -> (&'static str, &'static str) {
@@ -86,33 +165,43 @@ impl Codec {
     }
     fn command(&self) -> Command {
         let mut c = Command::new("ffmpeg");
-        c.args(["-v", "error", "-nostdin", "-xerror", "-threads", "1"]);
+        c.args([
+            "-v",
+            "error",
+            "-nostdin",
+            "-xerror",
+            "-threads",
+            "1",
+            "-filter_threads",
+            "3",
+        ]);
         if let Device::Vaapi(id) = self.device {
             c.arg("-vaapi_device")
                 .arg(std::env::var("RA_DRI").unwrap_or_else(|_| format!("/dev/dri/renderD{id}")));
         }
         c
     }
-    fn compress(&self, raw: &[u8]) -> Option<Vec<u8>> {
+    fn compress(&mut self, raw: std::sync::Arc<Vec<u8>>) -> Option<Vec<u8>> {
+        if let Some(pipe) = &self.pipe {
+            return pipe.exchange(raw);
+        }
         let (codec, pix) = self.format();
         let mut c = self.command();
         c.args([
             "-f",
             "rawvideo",
             "-pix_fmt",
-            pix,
+            "bgra",
             "-s",
             &format!("{}x{}", self.cfg.width, self.cfg.height),
             "-r",
             &self.cfg.target_fps.to_string(),
             "-i",
             "pipe:0",
-            "-frames:v",
-            "1",
             "-bf",
             "0",
             "-g",
-            "1",
+            "120",
             "-colorspace",
             "bt709",
             "-color_range",
@@ -120,8 +209,28 @@ impl Codec {
             "-b:v",
             &self.cfg.bitrate_bps.to_string(),
         ]);
+        if codec == "h264" && pix == "nv12" {
+            let baseline = if matches!(self.device, Device::Vaapi(_)) {
+                "constrained_baseline"
+            } else {
+                "baseline"
+            };
+            c.args(["-profile:v", baseline]);
+        }
+        if matches!(self.device, Device::Reference) && codec == "hevc" {
+            c.args(["-x265-params", "log-level=error:pools=none"]);
+        }
+        let upload = if matches!(self.device, Device::Vaapi(_)) {
+            ",hwupload"
+        } else {
+            ""
+        };
+        c.args([
+            "-vf",
+            &format!("scale=out_color_matrix=bt709:out_range=tv,format={pix}{upload}"),
+        ]);
         match self.device {
-            Device::Vaapi(_) => c.args(["-vf", "hwupload", "-c:v", &format!("{codec}_vaapi")]),
+            Device::Vaapi(_) => c.args(["-async_depth", "1", "-c:v", &format!("{codec}_vaapi")]),
             Device::Apple => c.args([
                 "-c:v",
                 &format!("{codec}_videotoolbox"),
@@ -147,16 +256,46 @@ impl Codec {
                 },
                 "-preset",
                 "ultrafast",
+                "-tune",
+                "zerolatency",
                 "-threads",
                 "1",
             ]),
         };
-        c.args(["-f", codec, "pipe:1"]);
-        run(c, raw, remote_assist_protocol::MAX_VIDEO_FRAME_BYTES)
+        c.args([
+            "-map",
+            "0:v",
+            "-f",
+            "tee",
+            &format!("[f=framecrc:flush_packets=1]pipe:2|[f={codec}:flush_packets=1]pipe:1"),
+        ]);
+        self.pipe = Some(Pipe::start(c, None)?);
+        self.pipe.as_ref()?.exchange(raw)
     }
-    fn expand(&self, data: &[u8], size: usize) -> Option<Vec<u8>> {
+    fn expand(&mut self, data: &[u8], size: usize) -> Option<Vec<u8>> {
+        // An AUD ends this AU in the parser. A local filler NAL spans FFmpeg's
+        // 32 KiB AVIO read buffer, so no future video frame is needed at idle.
+        let mut bytes = Vec::with_capacity(data.len() + 32800);
+        bytes.extend_from_slice(data);
+        bytes.extend_from_slice(match self.profile.0 {
+            CodecKind::Hevc => &[0, 0, 1, 70, 1, 0x50, 0, 0, 1, 76, 1],
+            CodecKind::H264 => &[0, 0, 1, 9, 0xf0, 0, 0, 1, 12],
+        });
+        bytes.resize(bytes.len() + 32768, 255);
+        bytes.push(128);
+        if let Some(pipe) = &self.pipe {
+            return pipe.exchange(bytes.into());
+        }
         let (codec, pix) = self.format();
         let mut c = self.command();
+        c.args([
+            "-flags",
+            "low_delay",
+            "-probesize",
+            "32",
+            "-analyzeduration",
+            "1",
+        ]);
         let accel = match self.device {
             Device::Vaapi(_) => "vaapi",
             Device::Nvidia => "cuda",
@@ -175,12 +314,23 @@ impl Codec {
                 },
             ]);
         }
-        c.args(["-f", codec, "-i", "pipe:0", "-frames:v", "1"]);
+        c.args(["-f", codec, "-i", "pipe:0"]);
         if !accel.is_empty() {
             c.args(["-vf", &format!("hwdownload,format={pix}")]);
         }
-        c.args(["-threads", "1", "-pix_fmt", pix, "-f", "rawvideo", "pipe:1"]);
-        run(c, data, size).filter(|v| v.len() == size)
+        c.args([
+            "-threads",
+            "1",
+            "-pix_fmt",
+            pix,
+            "-flush_packets",
+            "1",
+            "-f",
+            "rawvideo",
+            "pipe:1",
+        ]);
+        self.pipe = Some(Pipe::start(c, Some(size))?);
+        self.pipe.as_ref()?.exchange(bytes.into())
     }
 }
 
@@ -191,9 +341,14 @@ impl VideoEncoder for Codec {
     fn pixel_format(&self) -> PixelFormat {
         self.profile.1
     }
-    fn request_keyframe(&mut self) {}
+    fn request_keyframe(&mut self) {
+        self.pipe = None;
+    }
     fn set_bitrate_bps(&mut self, bps: u32) -> Result<(), CodecError> {
-        self.cfg.bitrate_bps = bps;
+        if self.cfg.bitrate_bps != bps {
+            self.pipe = None;
+            self.cfg.bitrate_bps = bps;
+        }
         Ok(())
     }
     fn encode(&mut self, f: &CapturedFrame) -> Result<Option<EncodedFrame>, CodecError> {
@@ -204,17 +359,8 @@ impl VideoEncoder for Codec {
         {
             return Err(CodecError::Encode("unexpected capture format".into()));
         }
-        let raw = if self.profile.1 == PixelFormat::Yuv444 {
-            let (y, u, v) = color::bgra_to_yuv444_bt709(&f.data, w, h);
-            [y, u, v].concat()
-        } else {
-            let (mut y, mut u, mut v) = Default::default();
-            color::bgra_to_i420_bt709(&f.data, w, h, &mut y, &mut u, &mut v);
-            y.extend(u.into_iter().zip(v).flat_map(|(u, v)| [u, v]));
-            y
-        };
         let data = self
-            .compress(&raw)
+            .compress(f.data.clone())
             .ok_or_else(|| CodecError::Encode(format!("{:?} encoder failed", self.device)))?;
         let seq = self.seq;
         self.seq += 1;
@@ -225,7 +371,7 @@ impl VideoEncoder for Codec {
             height: f.height,
             codec: self.profile.0,
             pixel_format: self.profile.1,
-            is_keyframe: true,
+            is_keyframe: random_access(&data, self.profile.0),
             data,
         }))
     }
@@ -238,8 +384,16 @@ impl VideoDecoder for Codec {
     fn decode(&mut self, f: &EncodedFrame) -> Result<Option<DecodedFrame>, CodecError> {
         let n = f.width as usize * f.height as usize;
         let planar = self.profile.1 == PixelFormat::Yuv444;
-        if n > 3840 * 2160 || !f.is_keyframe || (f.codec, f.pixel_format) != self.profile {
-            return Err(CodecError::Decode("invalid intra frame".into()));
+        if n > 3840 * 2160 || (f.codec, f.pixel_format) != self.profile {
+            return Err(CodecError::Decode("invalid profile".into()));
+        }
+        if (self.cfg.width, self.cfg.height) != (f.width, f.height) {
+            self.cfg.width = f.width;
+            self.cfg.height = f.height;
+            self.pipe = None;
+        }
+        if self.pipe.is_none() && !f.is_keyframe {
+            return Err(CodecError::Decode("missing IDR".into()));
         }
         let mut y = self
             .expand(&f.data, if planar { n * 3 } else { n * 3 / 2 })
@@ -267,13 +421,14 @@ impl VideoDecoder for Codec {
 }
 
 fn verified(profile: Profile, device: Device, cfg: EncoderConfig) -> bool {
-    let c = Codec::new(profile, device, cfg);
+    let mut c = Codec::new(profile, device, cfg);
     let n = (cfg.width * cfg.height) as usize;
     let planar = profile.1 == PixelFormat::Yuv444;
     let raw = vec![128; if planar { n * 3 } else { n * 3 / 2 }];
-    let Some(data) = c.compress(&raw) else {
+    let Some(data) = c.compress(vec![128; n * 4].into()) else {
         return false;
     };
+    c.pipe = None;
     let mut probe = Command::new("ffprobe");
     probe.args([
         "-v",
@@ -302,8 +457,12 @@ pub(super) fn probe(w: u32, h: u32) -> Vec<(Profile, Device)> {
         vec![Device::Nvidia]
     } else {
         let mut list = Vec::new();
-        if std::env::var_os("RA_DRI").is_some() {
-            list.push(Device::Vaapi(128));
+        if let Ok(path) = std::env::var("RA_DRI") {
+            let node = path
+                .strip_prefix("/dev/dri/renderD")
+                .and_then(|v| v.parse().ok())
+                .unwrap_or(0);
+            list.push(Device::Vaapi(node));
         } else {
             for id in 128..132 {
                 if std::path::Path::new(&format!("/dev/dri/renderD{id}")).exists() {
@@ -311,7 +470,9 @@ pub(super) fn probe(w: u32, h: u32) -> Vec<(Profile, Device)> {
                 }
             }
         }
-        list.push(Device::Nvidia);
+        if !cfg!(target_os = "linux") || std::path::Path::new("/dev/nvidiactl").exists() {
+            list.push(Device::Nvidia);
+        }
         list
     };
     remote_assist_protocol::handshake::PROFILES
@@ -337,4 +498,121 @@ fn hardware_round_trip() {
             .iter()
             .any(|(_, device)| !matches!(device, Device::Reference))
     );
+}
+
+#[test]
+#[ignore = "requires VAAPI HEVC on renderD129"]
+fn sustained_vaapi() {
+    use remote_assist_capture::{ScreenCapturer, SyntheticCapturer};
+    if std::env::var_os("RA_PREPROBE").is_some() {
+        let before = Instant::now();
+        let registry = Registry::probe(1280, 720);
+        assert!(
+            registry
+                .capabilities()
+                .profiles
+                .contains(&(CodecKind::Hevc, PixelFormat::Nv12))
+        );
+        eprintln!("registry probe {:?}", before.elapsed());
+    }
+    let mut cap = SyntheticCapturer::new(1280, 720);
+    let make = || {
+        Codec::new(
+            (CodecKind::Hevc, PixelFormat::Nv12),
+            Device::Vaapi(129),
+            EncoderConfig::low_latency_default(1280, 720),
+        )
+    };
+    let (mut enc, mut dec) = (make(), make());
+    let mut stream = Vec::new();
+    let mut stats = vec![];
+    let mut keys = vec![];
+    let start = Instant::now();
+    for i in 0..60 {
+        let f = cap.capture_frame().unwrap();
+        let t = Instant::now();
+        let packet = enc.encode(&f).unwrap().unwrap();
+        let encode = t.elapsed();
+        if packet.is_keyframe {
+            keys.push(i);
+        }
+        let d = Instant::now();
+        let out = dec.decode(&packet).unwrap().unwrap();
+        let m = [encode, d.elapsed(), t.elapsed()].map(|v| v.as_secs_f64() * 1000.);
+        assert_eq!(out.seq, i);
+        assert_eq!(out.y_plane.len(), 1280 * 720);
+        stats.push(m);
+        stream.extend_from_slice(&packet.data);
+    }
+    eprintln!(
+        "60/60 keys={keys:?} cold={:?} FPS={:.2}",
+        stats[0],
+        60. / start.elapsed().as_secs_f64()
+    );
+    assert_eq!(keys, [0]);
+    let mut probe = Command::new("ffprobe");
+    probe.args([
+        "-v",
+        "error",
+        "-f",
+        "hevc",
+        "-show_entries",
+        "frame=pict_type",
+        "-of",
+        "csv=p=0",
+        "pipe:0",
+    ]);
+    let frames = run(probe, &stream, 4096).unwrap();
+    let types = String::from_utf8(frames).unwrap();
+    assert_eq!(types.lines().filter(|l| l.starts_with('I')).count(), 1);
+    assert_eq!(types.lines().filter(|l| l.starts_with('P')).count(), 59);
+    eprintln!("ffprobe: 1 I + 59 P");
+    for j in 0..3 {
+        let mut v = stats[1..].iter().map(|m| m[j]).collect::<Vec<_>>();
+        v.sort_by(f64::total_cmp);
+        eprintln!(
+            "stage {j} p50 {:.2} p95 {:.2} steady {:.2} fps",
+            v[29],
+            v[55],
+            59000. / v.iter().sum::<f64>()
+        );
+    }
+    for i in 0..2 {
+        if i == 0 {
+            enc.request_keyframe()
+        } else {
+            enc.set_bitrate_bps(2000000).unwrap()
+        }
+        let k = enc.encode(&cap.capture_frame().unwrap()).unwrap().unwrap();
+        assert!(k.is_keyframe);
+        assert!(dec.decode(&k).unwrap().is_some());
+    }
+}
+
+#[test]
+#[ignore = "requires VAAPI H.264 on renderD129"]
+fn interoperate_with_openh264() {
+    use remote_assist_capture::{ScreenCapturer, SyntheticCapturer};
+    let mut cap = SyntheticCapturer::new(1280, 720);
+    let cfg = EncoderConfig::low_latency_default(1280, 720);
+    let make = || {
+        Codec::new(
+            (CodecKind::H264, PixelFormat::Nv12),
+            Device::Vaapi(129),
+            cfg,
+        )
+    };
+    let (mut hw_enc, mut hw_dec) = (make(), make());
+    let mut sw_enc = OpenH264Encoder::new(cfg).unwrap();
+    let mut sw_dec = OpenH264Decoder::new(cfg.color_space).unwrap();
+    for i in 0..4 {
+        let frame = cap.capture_frame().unwrap();
+        let h = hw_enc.encode(&frame).unwrap().unwrap();
+        assert_eq!(h.is_keyframe, i == 0);
+        assert!(sw_dec.decode(&h).unwrap().is_some());
+        let s = sw_enc.encode(&frame).unwrap().unwrap();
+        assert!(hw_dec.decode(&s).unwrap().is_some());
+    }
+    hw_enc.pipe.as_mut().unwrap().child.kill().unwrap();
+    assert!(hw_enc.encode(&cap.capture_frame().unwrap()).is_err());
 }

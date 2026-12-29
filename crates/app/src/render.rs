@@ -202,14 +202,8 @@ async fn negotiated_444_to_shader() -> anyhow::Result<()> {
         assert_eq!(n.pixel_format, PixelFormat::Yuv444);
         let profile = (n.codec, n.pixel_format);
         let cfg = EncoderConfig::low_latency_default(320, 180);
-        let packet = registry
-            .encoder(profile, n.intra, cfg)?
-            .encode(&frame)?
-            .unwrap();
-        let decoded = registry
-            .decoder(profile, n.intra, cfg)?
-            .decode(&packet)?
-            .unwrap();
+        let packet = registry.encoder(profile, cfg)?.encode(&frame)?.unwrap();
+        let decoded = registry.decoder(profile, cfg)?.decode(&packet)?.unwrap();
         assert_eq!(decoded.u_plane.len(), 320 * 180);
         assert_eq!(decoded.v_plane.len(), 320 * 180);
         let v = Video::new(&d, target, &decoded);

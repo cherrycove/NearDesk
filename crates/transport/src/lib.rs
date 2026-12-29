@@ -80,8 +80,8 @@ impl Default for TransportConfig {
     fn default() -> Self {
         Self {
             relay: RelaySelection::DefaultPublic,
-            max_inflight_video_streams: 2,
-            video_frame_timeout: Duration::from_millis(120),
+            max_inflight_video_streams: 16,
+            video_frame_timeout: Duration::from_millis(500),
         }
     }
 }

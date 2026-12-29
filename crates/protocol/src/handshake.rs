@@ -44,7 +44,6 @@ pub enum ColorSpace {
 /// Endpoint media capabilities exchanged during session handshake.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Capabilities {
-    pub avc_intra: bool,
     /// Exact pairs, never an implicit cross-product.
     pub profiles: Vec<(CodecKind, PixelFormat)>,
     /// Maximum supported frame width.
@@ -64,7 +63,6 @@ impl Capabilities {
     #[must_use]
     pub fn software() -> Self {
         Self {
-            avc_intra: false,
             profiles: vec![(CodecKind::H264, PixelFormat::Nv12)],
             max_width: 3840,
             max_height: 2160,
@@ -87,7 +85,6 @@ pub struct HandshakeRequest {
 /// Negotiated session parameters agreed upon by host and client.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct NegotiatedSession {
-    pub intra: bool,
     pub codec: CodecKind,
     pub pixel_format: PixelFormat,
     pub color_space: ColorSpace,
@@ -156,8 +153,6 @@ pub fn negotiate_session(
     let target_fps = host_caps.max_fps.min(req.capabilities.max_fps).clamp(1, 60);
 
     Ok(NegotiatedSession {
-        intra: (codec, pixel_format) != (CodecKind::H264, PixelFormat::Nv12)
-            || (host_caps.avc_intra && req.capabilities.avc_intra),
         codec,
         pixel_format,
         color_space: host_caps.color_space,
@@ -180,7 +175,6 @@ pub const PROFILES: [(CodecKind, PixelFormat); 4] = [
 fn exact_pairs_in_quality_order() {
     let host = Capabilities {
         profiles: PROFILES.to_vec(),
-        avc_intra: true,
         ..Capabilities::software()
     };
     let mut req = HandshakeRequest {
@@ -192,14 +186,14 @@ fn exact_pairs_in_quality_order() {
     for profile in PROFILES {
         let n = negotiate_session(&req, &host, &[9; 16], 1280, 720).unwrap();
         assert_eq!((n.codec, n.pixel_format), profile);
-        assert!(n.intra);
         req.capabilities.profiles.remove(0);
     }
     assert!(negotiate_session(&req, &host, &[9; 16], 1280, 720).is_err());
     req.capabilities = Capabilities::software();
-    assert!(
-        !negotiate_session(&req, &host, &[9; 16], 1280, 720)
+    assert_eq!(
+        negotiate_session(&req, &host, &[9; 16], 1280, 720)
             .unwrap()
-            .intra
+            .codec,
+        CodecKind::H264
     );
 }

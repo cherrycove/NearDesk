@@ -70,6 +70,10 @@ impl VideoStreamSender {
         }
     }
 
+    pub fn tune(&mut self, window: AckWindow) {
+        self.max_inflight = window.limit;
+        self.frame_timeout = window.timeout;
+    }
     fn prune_finished(&mut self) {
         self.inflight.retain(|item| !item.handle.is_finished());
     }
@@ -87,9 +91,12 @@ impl VideoStreamSender {
         self.counters
             .frames_scheduled
             .fetch_add(1, Ordering::Relaxed);
-        while self.inflight.len() >= self.max_inflight {
-            let Some(index) = victim(self.inflight.iter().map(|f| f.key), header.is_keyframe)
-            else {
+        while let Some(decision) = admission(
+            self.max_inflight,
+            self.inflight.iter().map(|f| f.key),
+            header.is_keyframe,
+        ) {
+            let Some(index) = decision else {
                 self.counters
                     .frames_dropped_stale
                     .fetch_add(1, Ordering::Relaxed);
@@ -315,6 +322,15 @@ impl Reorder {
     fn insert(&mut self, frame: ReceivedVideoFrame) {
         let seq = frame.header.seq;
         if seq >= self.next {
+            if frame.header.is_keyframe
+                && self
+                    .frames
+                    .first_key_value()
+                    .is_some_and(|(&old, _)| old > self.next && old < seq)
+            {
+                self.frames = self.frames.split_off(&seq);
+                self.next = seq;
+            }
             self.frames
                 .entry(seq)
                 .or_insert_with(|| (tokio::time::Instant::now(), frame));
@@ -370,4 +386,51 @@ fn reordered_delta_waits_for_idr_and_skips_reset_after_deadline() {
     assert_eq!(buffer.ready(buffer.deadline()).unwrap().header.seq, 3);
     buffer.insert(frame(2));
     assert!(buffer.ready(now).is_none());
+    buffer.insert(frame(6));
+    let mut key = frame(7);
+    key.header.is_keyframe = true;
+    buffer.insert(key);
+    assert_eq!(buffer.ready(now).unwrap().header.seq, 7);
+}
+
+/// FIN remains in flight until acknowledged. Include peer ACK delay and
+/// two scheduler ticks. Unknown paths get the conservative startup budget.
+#[derive(Clone, Copy)]
+pub struct AckWindow {
+    pub limit: usize,
+    pub timeout: Duration,
+    smoothed: Option<f32>,
+}
+impl Default for AckWindow {
+    fn default() -> Self {
+        Self {
+            limit: 16,
+            timeout: Duration::from_millis(500),
+            smoothed: None,
+        }
+    }
+}
+impl AckWindow {
+    pub fn update(&mut self, rtt: Option<f32>, period: Duration) {
+        let Some(sample) = rtt.filter(|v| v.is_finite() && *v > 0.) else {
+            *self = Self::default();
+            return;
+        };
+        let smooth = self.smoothed.map_or(sample, |old| old * 0.8 + sample * 0.2);
+        self.smoothed = Some(smooth);
+        let budget = smooth.max(sample).min(10000.);
+        self.limit = (((budget + 25.) / (period.as_secs_f32() * 1000.).max(1.)).ceil() as usize
+            + 2)
+        .clamp(4, 16);
+        self.timeout = Duration::from_millis((budget * 3.).ceil().max(150.) as u64);
+    }
+}
+/// None admits immediately. Otherwise evict the selected stream or reject
+/// the incoming delta when only protected keyframes remain.
+pub fn admission(
+    limit: usize,
+    keys: impl ExactSizeIterator<Item = bool>,
+    key: bool,
+) -> Option<Option<usize>> {
+    (keys.len() >= limit).then(|| victim(keys, key))
 }

@@ -22,7 +22,7 @@ pub use video::{CodecKind, PixelFormat, VideoFrameHeader};
 pub const PROTOCOL_VERSION: u16 = 2;
 
 /// ALPN identifier negotiated over iroh QUIC/TLS 1.3.
-pub const REMOTE_ASSIST_ALPN: &[u8] = b"remote-assist/m2/2";
+pub const REMOTE_ASSIST_ALPN: &[u8] = b"remote-assist/m2/2-stream";
 
 /// Upper bound for a single framed control message (1 MiB).
 pub const MAX_CONTROL_MESSAGE_BYTES: usize = 1024 * 1024;
