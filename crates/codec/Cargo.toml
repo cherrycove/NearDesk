@@ -1,0 +1,18 @@
+[package]
+name = "remote-assist-codec"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+
+[features]
+default = []
+# Reserved for M2 hardware-accelerated backends (VideoToolbox / NVENC / VAAPI)
+hwcodec = []
+
+[dependencies]
+openh264.workspace = true
+remote-assist-capture.workspace = true
+remote-assist-protocol.workspace = true
+thiserror.workspace = true
+tracing.workspace = true

@@ -1,0 +1,18 @@
+[package]
+name = "remote-assist-input"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+
+[features]
+default = []
+# Optional Linux Wayland input injection via enigo wayland / libei
+wayland = ["enigo/wayland"]
+libei = ["enigo/libei_tokio"]
+
+[dependencies]
+enigo.workspace = true
+remote-assist-protocol.workspace = true
+thiserror.workspace = true
+tracing.workspace = true

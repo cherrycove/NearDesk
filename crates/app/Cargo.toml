@@ -1,0 +1,26 @@
+[package]
+name = "remote-assist-app"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+
+[[bin]]
+name = "remote-assist"
+path = "src/main.rs"
+
+[dependencies]
+anyhow.workspace = true
+bytemuck = { version = "1", features = ["derive"] }
+clap.workspace = true
+eframe.workspace = true
+parking_lot.workspace = true
+rand.workspace = true
+remote-assist-capture.workspace = true
+remote-assist-codec.workspace = true
+remote-assist-input.workspace = true
+remote-assist-protocol.workspace = true
+remote-assist-transport.workspace = true
+tokio.workspace = true
+tracing.workspace = true
+tracing-subscriber.workspace = true

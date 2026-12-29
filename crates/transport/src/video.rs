@@ -1,0 +1,280 @@
+use std::collections::VecDeque;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::Duration;
+
+use iroh::endpoint::{Connection, VarInt};
+use remote_assist_protocol::{
+    MAX_CONTROL_MESSAGE_BYTES, MAX_VIDEO_FRAME_BYTES, VideoFrameHeader, encode_video_frame,
+};
+use tokio::sync::{mpsc, oneshot};
+use tokio::task::JoinHandle;
+
+use crate::TransportError;
+
+/// QUIC application error code passed to `SendStream::reset` when evicting a stale video frame.
+pub const RESET_CODE_STALE_FRAME: u32 = 0x57A1_E001;
+
+/// Snapshot of video stream scheduler counters.
+#[derive(Debug, Clone, Copy, Default)]
+pub struct VideoSendStats {
+    pub frames_scheduled: u64,
+    pub frames_completed: u64,
+    pub frames_dropped_stale: u64,
+    pub bytes_sent: u64,
+}
+
+struct InflightStream {
+    seq: u64,
+    cancel_tx: Option<oneshot::Sender<()>>,
+    handle: JoinHandle<()>,
+}
+
+struct SharedCounters {
+    frames_scheduled: AtomicU64,
+    frames_completed: AtomicU64,
+    frames_dropped_stale: AtomicU64,
+    bytes_sent: AtomicU64,
+}
+
+/// Sends each encoded video frame over its own independent unidirectional QUIC stream (`open_uni`).
+///
+/// Guarantees low latency with zero Head-of-Line blocking:
+/// - Never uses `send_datagram`.
+/// - Enforces `max_inflight` concurrent streams; if a new frame arrives while saturated,
+///   the oldest in-flight stream is actively cancelled via QUIC `RESET_STREAM`.
+/// - Enforces `frame_timeout`; any frame stuck longer than `frame_timeout` is reset cleanly.
+pub struct VideoStreamSender {
+    conn: Connection,
+    max_inflight: usize,
+    frame_timeout: Duration,
+    inflight: VecDeque<InflightStream>,
+    counters: Arc<SharedCounters>,
+}
+
+impl VideoStreamSender {
+    #[must_use]
+    pub fn new(conn: Connection, max_inflight: usize, frame_timeout: Duration) -> Self {
+        Self {
+            conn,
+            max_inflight: max_inflight.max(1),
+            frame_timeout,
+            inflight: VecDeque::new(),
+            counters: Arc::new(SharedCounters {
+                frames_scheduled: AtomicU64::new(0),
+                frames_completed: AtomicU64::new(0),
+                frames_dropped_stale: AtomicU64::new(0),
+                bytes_sent: AtomicU64::new(0),
+            }),
+        }
+    }
+
+    fn prune_finished(&mut self) {
+        self.inflight.retain(|item| !item.handle.is_finished());
+    }
+
+    /// Schedules a video frame onto a fresh unidirectional QUIC stream.
+    /// Evicts the oldest in-flight frame via QUIC `RESET_STREAM` if `max_inflight` is reached.
+    pub async fn send_frame(
+        &mut self,
+        header: &VideoFrameHeader,
+        payload: &[u8],
+    ) -> Result<(), TransportError> {
+        let wire = encode_video_frame(header, payload)?;
+        self.prune_finished();
+
+        while self.inflight.len() >= self.max_inflight {
+            if let Some(mut oldest) = self.inflight.pop_front() {
+                if let Some(cancel) = oldest.cancel_tx.take() {
+                    let _ = cancel.send(());
+                }
+                let _ = oldest.handle.await;
+                tracing::debug!(
+                    evicted_seq = oldest.seq,
+                    new_seq = header.seq,
+                    "evicting stale in-flight video uni-stream via RESET_STREAM"
+                );
+            }
+        }
+
+        let (cancel_tx, mut cancel_rx) = oneshot::channel::<()>();
+        let conn = self.conn.clone();
+        let deadline = tokio::time::Instant::now() + self.frame_timeout;
+        let counters = Arc::clone(&self.counters);
+        let seq = header.seq;
+        counters.frames_scheduled.fetch_add(1, Ordering::Relaxed);
+
+        let handle = tokio::spawn(async move {
+            let open_res = tokio::select! {
+                biased;
+                _ = &mut cancel_rx => {
+                    counters.frames_dropped_stale.fetch_add(1, Ordering::Relaxed);
+                    return;
+                }
+                res = tokio::time::timeout_at(deadline, conn.open_uni()) => res,
+            };
+
+            let Ok(Ok(mut send_stream)) = open_res else {
+                counters
+                    .frames_dropped_stale
+                    .fetch_add(1, Ordering::Relaxed);
+                return;
+            };
+
+            let write_future = async {
+                send_stream.write_all(&wire).await.ok()?;
+                send_stream.finish().ok()?;
+                // finish only queues FIN. Retain the stream until ACK so congestion
+                // can still trigger a RESET_STREAM after the write was buffered.
+                match send_stream.stopped().await {
+                    Ok(None) => Some(wire.len()),
+                    _ => None,
+                }
+            };
+
+            tokio::select! {
+                biased;
+                _ = &mut cancel_rx => {
+                    let _ = send_stream.reset(VarInt::from_u32(RESET_CODE_STALE_FRAME));
+                    counters.frames_dropped_stale.fetch_add(1, Ordering::Relaxed);
+                }
+                res = tokio::time::timeout_at(deadline, write_future) => {
+                    match res {
+                        Ok(Some(bytes)) => {
+                            counters.frames_completed.fetch_add(1, Ordering::Relaxed);
+                            counters.bytes_sent.fetch_add(bytes as u64, Ordering::Relaxed);
+                        }
+                        _ => {
+                            let _ = send_stream.reset(VarInt::from_u32(RESET_CODE_STALE_FRAME));
+                            counters.frames_dropped_stale.fetch_add(1, Ordering::Relaxed);
+                        }
+                    }
+                }
+            }
+        });
+
+        self.inflight.push_back(InflightStream {
+            seq,
+            cancel_tx: Some(cancel_tx),
+            handle,
+        });
+        Ok(())
+    }
+
+    /// Waits for all currently scheduled in-flight video streams to complete or time out.
+    pub async fn flush(&mut self) {
+        while let Some(item) = self.inflight.pop_front() {
+            let _ = item.handle.await;
+        }
+    }
+
+    /// Returns a snapshot of sent / dropped counters.
+    #[must_use]
+    pub fn stats(&self) -> VideoSendStats {
+        VideoSendStats {
+            frames_scheduled: self.counters.frames_scheduled.load(Ordering::Relaxed),
+            frames_completed: self.counters.frames_completed.load(Ordering::Relaxed),
+            frames_dropped_stale: self.counters.frames_dropped_stale.load(Ordering::Relaxed),
+            bytes_sent: self.counters.bytes_sent.load(Ordering::Relaxed),
+        }
+    }
+}
+
+/// A complete video frame received from an independent unidirectional QUIC stream.
+#[derive(Debug, Clone)]
+pub struct ReceivedVideoFrame {
+    pub header: VideoFrameHeader,
+    pub payload: Vec<u8>,
+}
+
+/// Accepts concurrent unidirectional QUIC video streams and delivers non-stale frames.
+pub struct VideoStreamReceiver {
+    rx: mpsc::Receiver<ReceivedVideoFrame>,
+    acceptor: JoinHandle<()>,
+}
+
+impl VideoStreamReceiver {
+    #[must_use]
+    pub fn spawn(conn: Connection) -> Self {
+        let (tx, rx) = mpsc::channel(2);
+        let acceptor = tokio::spawn(async move {
+            let mut readers = tokio::task::JoinSet::new();
+            let mut latest = None;
+            loop {
+                tokio::select! {
+                    Some(result)=readers.join_next(), if !readers.is_empty()=>{
+                        if let Ok(Ok(Ok(frame)))=result {
+                            let frame: ReceivedVideoFrame=frame;
+                            if latest.is_none_or(|seq|frame.header.seq>seq) {
+                                latest=Some(frame.header.seq);
+                                if tx.send(frame).await.is_err(){break}
+                            }
+                        }
+                    }
+                    result=conn.accept_uni(), if readers.len()<4=>{
+                        let Ok(mut stream)=result else {break};
+                        readers.spawn(async move{
+                            tokio::time::timeout(Duration::from_secs(2),read_video_uni_stream(&mut stream)).await
+                        });
+                    }
+                }
+            }
+        });
+
+        Self { rx, acceptor }
+    }
+
+    pub async fn recv(&mut self) -> Option<ReceivedVideoFrame> {
+        self.rx.recv().await
+    }
+}
+
+impl Drop for VideoStreamReceiver {
+    fn drop(&mut self) {
+        self.acceptor.abort();
+    }
+}
+
+async fn read_video_uni_stream(
+    recv: &mut iroh::endpoint::RecvStream,
+) -> Result<ReceivedVideoFrame, TransportError> {
+    let mut hdr_len_buf = [0u8; 4];
+    recv.read_exact(&mut hdr_len_buf)
+        .await
+        .map_err(|e| TransportError::StreamIo(format!("read video hdr len: {e}")))?;
+    let hdr_len = u32::from_be_bytes(hdr_len_buf) as usize;
+    if hdr_len > MAX_CONTROL_MESSAGE_BYTES {
+        return Err(TransportError::StreamIo("video header too large".into()));
+    }
+
+    let mut hdr_buf = vec![0u8; hdr_len];
+    recv.read_exact(&mut hdr_buf)
+        .await
+        .map_err(|e| TransportError::StreamIo(format!("read video hdr: {e}")))?;
+    let header: VideoFrameHeader = postcard_decode_header(&hdr_buf)?;
+
+    let payload_len = header.payload_len as usize;
+    if payload_len > MAX_VIDEO_FRAME_BYTES {
+        return Err(TransportError::StreamIo("video payload too large".into()));
+    }
+
+    let mut payload = vec![0u8; payload_len];
+    recv.read_exact(&mut payload)
+        .await
+        .map_err(|e| TransportError::StreamIo(format!("read video payload: {e}")))?;
+
+    // Consume FIN as well. Dropping a partially read stream sends STOP_SENDING.
+    if recv
+        .read(&mut [0])
+        .await
+        .map_err(|e| TransportError::StreamIo(e.to_string()))?
+        .is_some()
+    {
+        return Err(TransportError::StreamIo("trailing frame data".into()));
+    }
+    Ok(ReceivedVideoFrame { header, payload })
+}
+
+fn postcard_decode_header(bytes: &[u8]) -> Result<VideoFrameHeader, TransportError> {
+    remote_assist_protocol::framing::decode_video_header(bytes).map_err(TransportError::Protocol)
+}

@@ -1,0 +1,647 @@
+//! QUIC / iroh P2P + self-hosted Relay transport layer for `remote-assist`.
+//!
+//! Architecture:
+//! - Reliable bidirectional QUIC stream for handshake, input events, RTT pings, and PLI requests.
+//! - Independent unidirectional QUIC streams (`open_uni`) per video frame with bounded in-flight
+//!   concurrency and active QUIC `RESET_STREAM` cancellation of stale/timed-out frames
+//!   (never uses `send_datagram` for large video frames).
+//! - Supports custom local/self-hosted `iroh-relay` URLs (`http://127.0.0.1:3340` or LAN/VPS),
+//!   n0 default relays, or pure direct mode (`RelayMode::Disabled`).
+
+use std::collections::BTreeSet;
+use std::net::SocketAddr;
+use std::time::Duration;
+
+use iroh::endpoint::presets;
+use iroh::{Endpoint, EndpointAddr, EndpointId, RelayMode, RelayUrl, TransportAddr};
+use remote_assist_protocol::{ConnectionTicket, REMOTE_ASSIST_ALPN};
+
+pub mod control;
+pub mod video;
+
+pub use control::{ControlReceiver, ControlSender};
+pub use video::{
+    RESET_CODE_STALE_FRAME, ReceivedVideoFrame, VideoSendStats, VideoStreamReceiver,
+    VideoStreamSender,
+};
+
+/// Transport-level errors.
+#[derive(Debug, thiserror::Error)]
+pub enum TransportError {
+    #[error("failed to bind iroh endpoint: {0}")]
+    Bind(String),
+
+    #[error("invalid relay URL '{url}': {reason}")]
+    InvalidRelayUrl { url: String, reason: String },
+
+    #[error("invalid endpoint id in ticket: {0}")]
+    InvalidEndpointId(String),
+
+    #[error("connection failed: {0}")]
+    Connect(String),
+
+    #[error("accept failed: {0}")]
+    Accept(String),
+
+    #[error("stream I/O error: {0}")]
+    StreamIo(String),
+
+    #[error("protocol error: {0}")]
+    Protocol(#[from] remote_assist_protocol::ProtocolError),
+
+    #[error("connection closed")]
+    Closed,
+}
+
+/// Relay server configuration strategy.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum RelaySelection {
+    /// Use one or more custom relay URLs (e.g. local `http://127.0.0.1:3340` or LAN/VPS relay).
+    Custom(Vec<String>),
+    /// Disable IP transports to exercise a self-hosted relay end to end.
+    RelayOnly(Vec<String>),
+    /// Use iroh's default public relay network.
+    DefaultPublic,
+    /// Disable relays completely (direct LAN / loopback only).
+    Disabled,
+}
+
+/// Configuration for binding a [`TransportEndpoint`].
+#[derive(Debug, Clone)]
+pub struct TransportConfig {
+    pub relay: RelaySelection,
+    /// Maximum concurrent in-flight video uni-streams before cancelling the oldest stale frame.
+    pub max_inflight_video_streams: usize,
+    /// Timeout before an uncompleted video uni-stream is aborted via QUIC `RESET_STREAM`.
+    pub video_frame_timeout: Duration,
+}
+
+impl Default for TransportConfig {
+    fn default() -> Self {
+        Self {
+            relay: RelaySelection::DefaultPublic,
+            max_inflight_video_streams: 2,
+            video_frame_timeout: Duration::from_millis(120),
+        }
+    }
+}
+
+/// Active transport path reported by iroh multipath state.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ConnectionPathKind {
+    Direct,
+    Relay,
+    Unknown,
+}
+
+impl std::fmt::Display for ConnectionPathKind {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Direct => write!(f, "P2P Direct"),
+            Self::Relay => write!(f, "Relay"),
+            Self::Unknown => write!(f, "Connecting"),
+        }
+    }
+}
+
+/// Snapshot of transport-level path & latency telemetry for the status HUD.
+#[derive(Debug, Clone, Copy)]
+pub struct ConnectionStats {
+    pub path_kind: ConnectionPathKind,
+    pub rtt_ms: Option<f32>,
+}
+
+/// Managed iroh QUIC endpoint capable of hosting or dialing remote-assist sessions.
+pub struct TransportEndpoint {
+    endpoint: Endpoint,
+    config: TransportConfig,
+    configured_relays: Vec<String>,
+}
+
+impl TransportEndpoint {
+    /// Binds a new iroh QUIC endpoint with the requested relay configuration.
+    pub async fn bind(config: TransportConfig) -> Result<Self, TransportError> {
+        let mut configured_relays = Vec::new();
+        let endpoint = match &config.relay {
+            RelaySelection::DefaultPublic => Endpoint::builder(presets::N0)
+                .alpns(vec![REMOTE_ASSIST_ALPN.to_vec()])
+                .bind()
+                .await
+                .map_err(|e| TransportError::Bind(e.to_string()))?,
+            RelaySelection::Disabled => Endpoint::builder(presets::Minimal)
+                .relay_mode(RelayMode::Disabled)
+                .alpns(vec![REMOTE_ASSIST_ALPN.to_vec()])
+                .bind()
+                .await
+                .map_err(|e| TransportError::Bind(e.to_string()))?,
+            RelaySelection::Custom(urls) | RelaySelection::RelayOnly(urls) => {
+                let mut parsed = Vec::with_capacity(urls.len());
+                for raw in urls {
+                    let url: RelayUrl =
+                        raw.parse().map_err(|e| TransportError::InvalidRelayUrl {
+                            url: raw.clone(),
+                            reason: format!("{e}"),
+                        })?;
+                    if !matches!(url.scheme(), "http" | "https") || url.host().is_none() {
+                        return Err(TransportError::InvalidRelayUrl {
+                            url: raw.clone(),
+                            reason: "expected HTTP(S) URL".into(),
+                        });
+                    }
+                    configured_relays.push(url.to_string());
+                    parsed.push(url);
+                }
+                let mut builder = Endpoint::builder(presets::Minimal);
+                if matches!(config.relay, RelaySelection::RelayOnly(_)) {
+                    builder = builder.clear_ip_transports();
+                }
+                builder
+                    .relay_mode(RelayMode::custom(parsed))
+                    .alpns(vec![REMOTE_ASSIST_ALPN.to_vec()])
+                    .bind()
+                    .await
+                    .map_err(|e| TransportError::Bind(e.to_string()))?
+            }
+        };
+
+        // Wait briefly for relay/address discovery when relay is enabled (non-fatal if offline).
+        if !matches!(config.relay, RelaySelection::Disabled) {
+            let _ = tokio::time::timeout(Duration::from_millis(1200), endpoint.online()).await;
+        }
+
+        Ok(Self {
+            endpoint,
+            config,
+            configured_relays,
+        })
+    }
+
+    /// Returns this endpoint's Ed25519 public key bytes.
+    #[must_use]
+    pub fn endpoint_id_bytes(&self) -> [u8; 32] {
+        *self.endpoint.id().as_bytes()
+    }
+
+    /// Builds a self-contained [`ConnectionTicket`] embedding this endpoint's public key,
+    /// discovered relay URLs, and direct socket addresses.
+    #[must_use]
+    pub fn create_ticket(&self, session_token: [u8; 16]) -> ConnectionTicket {
+        let addr = self.endpoint.addr();
+        let mut relay_urls: Vec<String> = addr.relay_urls().map(ToString::to_string).collect();
+        for r in &self.configured_relays {
+            if !relay_urls.contains(r) {
+                relay_urls.push(r.clone());
+            }
+        }
+        let mut direct_addrs: Vec<SocketAddr> = addr.ip_addrs().copied().collect();
+        // Ensure bound local sockets are present even in relay-disabled loopback tests.
+        for sock in self.endpoint.bound_sockets() {
+            if !sock.ip().is_unspecified() && !direct_addrs.contains(&sock) {
+                direct_addrs.push(sock);
+            }
+        }
+        ConnectionTicket::new(
+            *self.endpoint.id().as_bytes(),
+            relay_urls,
+            direct_addrs,
+            session_token,
+        )
+    }
+
+    /// Waits for a single incoming client connection and accepts its reliable control bi-stream.
+    pub async fn accept_session(&self) -> Result<TransportSession, TransportError> {
+        let incoming = self.endpoint.accept().await.ok_or(TransportError::Closed)?;
+        let conn = incoming
+            .await
+            .map_err(|e| TransportError::Accept(e.to_string()))?;
+        let (ctrl_send, ctrl_recv) =
+            tokio::time::timeout(Duration::from_secs(10), conn.accept_bi())
+                .await
+                .map_err(|_| TransportError::Accept("control stream timeout".into()))?
+                .map_err(|e| TransportError::Accept(format!("accept control bi-stream: {e}")))?;
+        Ok(TransportSession::new(
+            conn,
+            ControlSender::new(ctrl_send),
+            ControlReceiver::new(ctrl_recv),
+            self.config.max_inflight_video_streams,
+            self.config.video_frame_timeout,
+        ))
+    }
+
+    /// Connects to a host using a decoded [`ConnectionTicket`] and opens the control bi-stream.
+    pub async fn connect_ticket(
+        &self,
+        ticket: &ConnectionTicket,
+    ) -> Result<TransportSession, TransportError> {
+        let peer_id = EndpointId::from_bytes(&ticket.endpoint_id)
+            .map_err(|e| TransportError::InvalidEndpointId(e.to_string()))?;
+
+        let mut addrs: BTreeSet<TransportAddr> = BTreeSet::new();
+        let relay_urls = match &self.config.relay {
+            RelaySelection::Disabled => &[][..],
+            RelaySelection::Custom(_) | RelaySelection::RelayOnly(_) => {
+                self.configured_relays.as_slice()
+            }
+            RelaySelection::DefaultPublic => ticket.relay_urls.as_slice(),
+        };
+        for raw_url in relay_urls {
+            if let Ok(relay_url) = raw_url.parse::<RelayUrl>() {
+                addrs.insert(TransportAddr::Relay(relay_url));
+            }
+        }
+        for sock in &ticket.direct_addrs {
+            addrs.insert(TransportAddr::Ip(*sock));
+        }
+
+        let endpoint_addr = EndpointAddr::from_parts(peer_id, addrs);
+        let conn = self
+            .endpoint
+            .connect(endpoint_addr, REMOTE_ASSIST_ALPN)
+            .await
+            .map_err(|e| TransportError::Connect(e.to_string()))?;
+
+        let (ctrl_send, ctrl_recv) = conn
+            .open_bi()
+            .await
+            .map_err(|e| TransportError::Connect(format!("open control bi-stream: {e}")))?;
+
+        Ok(TransportSession::new(
+            conn,
+            ControlSender::new(ctrl_send),
+            ControlReceiver::new(ctrl_recv),
+            self.config.max_inflight_video_streams,
+            self.config.video_frame_timeout,
+        ))
+    }
+
+    /// Gracefully closes the underlying iroh endpoint.
+    pub async fn close(self) {
+        self.endpoint.close().await;
+    }
+}
+
+/// Active peer-to-peer QUIC session separating reliable control traffic from
+/// independent per-frame unidirectional video streams.
+pub struct TransportSession {
+    conn: iroh::endpoint::Connection,
+    control_tx: Option<ControlSender>,
+    control_rx: Option<ControlReceiver>,
+    max_inflight_video_streams: usize,
+    video_frame_timeout: Duration,
+}
+
+impl TransportSession {
+    fn new(
+        conn: iroh::endpoint::Connection,
+        control_tx: ControlSender,
+        control_rx: ControlReceiver,
+        max_inflight_video_streams: usize,
+        video_frame_timeout: Duration,
+    ) -> Self {
+        Self {
+            conn,
+            control_tx: Some(control_tx),
+            control_rx: Some(control_rx),
+            max_inflight_video_streams,
+            video_frame_timeout,
+        }
+    }
+
+    /// Takes ownership of the reliable bidirectional control stream halves.
+    pub fn take_control(&mut self) -> Option<(ControlSender, ControlReceiver)> {
+        match (self.control_tx.take(), self.control_rx.take()) {
+            (Some(tx), Some(rx)) => Some((tx, rx)),
+            _ => None,
+        }
+    }
+
+    /// Creates a [`VideoStreamSender`] that sends each video frame on its own QUIC uni-stream
+    /// and resets stale frames via `RESET_STREAM` when backpressure builds.
+    #[must_use]
+    pub fn video_sender(&self) -> VideoStreamSender {
+        VideoStreamSender::new(
+            self.conn.clone(),
+            self.max_inflight_video_streams,
+            self.video_frame_timeout,
+        )
+    }
+
+    /// Starts accepting incoming video uni-streams and returning them via a [`VideoStreamReceiver`].
+    #[must_use]
+    pub fn video_receiver(&self) -> VideoStreamReceiver {
+        VideoStreamReceiver::spawn(self.conn.clone())
+    }
+
+    /// Queries the current iroh multipath state (Direct P2P vs Relay) and smoothed RTT.
+    #[must_use]
+    pub fn stats(&self) -> ConnectionStats {
+        self.stats_handle().stats()
+    }
+
+    /// Returns a cloneable stats handle bound to the underlying QUIC connection.
+    #[must_use]
+    pub fn stats_handle(&self) -> ConnectionStatsHandle {
+        ConnectionStatsHandle {
+            conn: self.conn.clone(),
+        }
+    }
+
+    /// Closes the QUIC connection cleanly.
+    pub fn close(&self, reason: &[u8]) {
+        self.conn.close(0u32.into(), reason);
+    }
+}
+
+/// Lightweight cloneable handle for polling path & RTT stats from UI/telemetry tasks.
+#[derive(Clone)]
+pub struct ConnectionStatsHandle {
+    conn: iroh::endpoint::Connection,
+}
+
+impl ConnectionStatsHandle {
+    #[must_use]
+    pub fn stats(&self) -> ConnectionStats {
+        let paths = self.conn.paths();
+        let selected = paths
+            .iter()
+            .find(|p| p.is_selected())
+            .or_else(|| paths.iter().next());
+        match selected {
+            Some(p) => ConnectionStats {
+                path_kind: if p.is_ip() {
+                    ConnectionPathKind::Direct
+                } else if p.is_relay() {
+                    ConnectionPathKind::Relay
+                } else {
+                    ConnectionPathKind::Unknown
+                },
+                rtt_ms: Some(p.rtt().as_secs_f32() * 1000.0),
+            },
+            None => ConnectionStats {
+                path_kind: ConnectionPathKind::Unknown,
+                rtt_ms: None,
+            },
+        }
+    }
+
+    pub fn close(&self, reason: &[u8]) {
+        self.conn.close(0u32.into(), reason);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::time::Duration;
+
+    use remote_assist_protocol::{
+        CodecKind, ConnectionTicket, ControlMessage, InputEvent, PixelFormat, VideoFrameHeader,
+    };
+
+    use crate::{ConnectionPathKind, RelaySelection, TransportConfig, TransportEndpoint};
+
+    #[tokio::test]
+    async fn iroh_quic_loopback_control_and_large_video_uni_streams() {
+        let cfg = TransportConfig {
+            relay: RelaySelection::Disabled,
+            max_inflight_video_streams: 4,
+            video_frame_timeout: Duration::from_millis(500),
+        };
+
+        let host_ep = TransportEndpoint::bind(cfg.clone())
+            .await
+            .expect("bind host");
+        let client_ep = TransportEndpoint::bind(cfg).await.expect("bind client");
+
+        let token = [0xAB; 16];
+        let ticket_str = host_ep
+            .create_ticket(token)
+            .encode_string()
+            .expect("ticket");
+        let decoded_ticket = ConnectionTicket::decode_string(&ticket_str).expect("decode");
+
+        let accept_task = tokio::spawn(async move {
+            let mut session = host_ep.accept_session().await.expect("accept session");
+            let (mut ctrl_tx, mut ctrl_rx) = session.take_control().expect("control");
+            let msg = ctrl_rx.recv().await.expect("recv ping");
+            assert_eq!(
+                msg,
+                ControlMessage::Ping {
+                    seq: 1,
+                    sent_us: 12345
+                }
+            );
+            ctrl_tx
+                .send(&ControlMessage::Pong {
+                    seq: 1,
+                    sent_us: 12345,
+                })
+                .await
+                .expect("send pong");
+
+            // Send 10 large video frames (128 KiB each — far beyond datagram MTU) over independent uni-streams
+            let mut video_tx = session.video_sender();
+            for seq in 0u64..10 {
+                let hdr = VideoFrameHeader {
+                    seq,
+                    timestamp_us: seq * 16_666,
+                    width: 1280,
+                    height: 720,
+                    pixel_format: PixelFormat::Nv12,
+                    codec: CodecKind::H264,
+                    is_keyframe: seq == 0,
+                    payload_len: 0,
+                };
+                let payload = vec![(seq as u8).wrapping_add(1); 128 * 1024];
+                video_tx
+                    .send_frame(&hdr, &payload)
+                    .await
+                    .expect("send frame");
+                video_tx.flush().await;
+            }
+            video_tx.flush().await;
+            assert_eq!(
+                ctrl_rx.recv().await.expect("release"),
+                ControlMessage::Input(InputEvent::ReleaseAllModifiers)
+            );
+            (session, host_ep)
+        });
+
+        let mut client_session = client_ep
+            .connect_ticket(&decoded_ticket)
+            .await
+            .expect("connect");
+        let (mut ctrl_tx, mut ctrl_rx) = client_session.take_control().expect("client control");
+        let mut video_rx = client_session.video_receiver();
+
+        ctrl_tx
+            .send(&ControlMessage::Ping {
+                seq: 1,
+                sent_us: 12345,
+            })
+            .await
+            .expect("send ping");
+        let pong = ctrl_rx.recv().await.expect("recv pong");
+        assert_eq!(
+            pong,
+            ControlMessage::Pong {
+                seq: 1,
+                sent_us: 12345
+            }
+        );
+
+        let mut received_seqs = Vec::new();
+        while received_seqs.len() < 10 {
+            let frame = tokio::time::timeout(Duration::from_secs(5), video_rx.recv())
+                .await
+                .expect("recv timeout")
+                .expect("frame");
+            assert_eq!(frame.payload.len(), 128 * 1024);
+            assert_eq!(frame.payload[0], (frame.header.seq as u8).wrapping_add(1));
+            received_seqs.push(frame.header.seq);
+        }
+
+        let stats = client_session.stats();
+        assert_eq!(stats.path_kind, ConnectionPathKind::Direct);
+        assert!(stats.rtt_ms.is_some());
+
+        // Also verify input event round-trip
+        ctrl_tx
+            .send(&ControlMessage::Input(InputEvent::ReleaseAllModifiers))
+            .await
+            .expect("send release");
+
+        let (host_session, host_ep) = accept_task.await.expect("host task");
+        client_session.close(b"test done");
+        host_session.close(b"test done");
+        host_ep.close().await;
+        client_ep.close().await;
+    }
+
+    #[tokio::test]
+    async fn video_sender_resets_stale_streams_when_inflight_limit_exceeded() {
+        let cfg = TransportConfig {
+            relay: RelaySelection::Disabled,
+            max_inflight_video_streams: 1,
+            video_frame_timeout: Duration::from_secs(2),
+        };
+        let host_ep = TransportEndpoint::bind(cfg.clone())
+            .await
+            .expect("bind host");
+        let client_ep = TransportEndpoint::bind(cfg).await.expect("bind client");
+        let ticket = host_ep.create_ticket([1u8; 16]);
+
+        let host_task = tokio::spawn(async move {
+            let mut session = host_ep.accept_session().await.expect("accept");
+            let (_tx, mut rx) = session.take_control().expect("ctrl");
+            let _ = rx.recv().await;
+
+            let mut video_tx = session.video_sender();
+            // Blast 20 large 512 KiB frames back-to-back with max_inflight=1 to exercise RESET_STREAM eviction
+            for seq in 0u64..20 {
+                let hdr = VideoFrameHeader {
+                    seq,
+                    timestamp_us: seq * 1000,
+                    width: 1920,
+                    height: 1080,
+                    pixel_format: PixelFormat::Nv12,
+                    codec: CodecKind::H264,
+                    is_keyframe: seq == 0,
+                    payload_len: 0,
+                };
+                let payload = vec![0x5A; 512 * 1024];
+                video_tx.send_frame(&hdr, &payload).await.expect("schedule");
+            }
+            video_tx.flush().await;
+            let stats = video_tx.stats();
+            (stats, session, host_ep)
+        });
+
+        let mut client_session = client_ep.connect_ticket(&ticket).await.expect("connect");
+        let (mut tx, _rx) = client_session.take_control().expect("ctrl");
+        let mut video_rx = client_session.video_receiver();
+        tx.send(&ControlMessage::Ping { seq: 0, sent_us: 0 })
+            .await
+            .expect("ping");
+
+        // The final sequence must survive eviction, even when the executor is busy.
+        tokio::time::timeout(Duration::from_secs(5), async {
+            loop {
+                let frame = video_rx.recv().await.expect("video stream");
+                if frame.header.seq == 19 {
+                    assert_eq!(frame.payload, vec![0x5A; 512 * 1024]);
+                    break;
+                }
+            }
+        })
+        .await
+        .expect("latest frame timed out");
+
+        let (stats, host_session, host_ep) = host_task.await.expect("host task");
+        assert_eq!(stats.frames_scheduled, 20);
+        assert!(stats.frames_dropped_stale > 0);
+        assert!(
+            stats.frames_completed + stats.frames_dropped_stale == 20,
+            "all scheduled frames accounted for: {stats:?}"
+        );
+
+        client_session.close(b"done");
+        host_session.close(b"done");
+        host_ep.close().await;
+        client_ep.close().await;
+    }
+
+    #[tokio::test]
+    async fn stalled_stream_receives_reset_code() -> anyhow::Result<()> {
+        let cfg = TransportConfig {
+            relay: RelaySelection::Disabled,
+            max_inflight_video_streams: 1,
+            video_frame_timeout: Duration::from_millis(500),
+        };
+        let host = TransportEndpoint::bind(cfg.clone()).await?;
+        let client = TransportEndpoint::bind(cfg).await?;
+        let ticket = host.create_ticket([2; 16]);
+        tokio::time::timeout(Duration::from_secs(10), async {
+            let dial = async {
+                let mut peer = client.connect_ticket(&ticket).await?;
+                let (mut tx, _rx) = peer.take_control().expect("control");
+                tx.send(&ControlMessage::Ping { seq: 1, sent_us: 0 })
+                    .await?;
+                Ok::<_, super::TransportError>(peer)
+            };
+            let (server, peer) = tokio::try_join!(host.accept_session(), dial)?;
+            let mut sender = server.video_sender();
+            let header = VideoFrameHeader {
+                seq: 0,
+                timestamp_us: 0,
+                width: 1920,
+                height: 1080,
+                pixel_format: PixelFormat::Nv12,
+                codec: CodecKind::H264,
+                is_keyframe: true,
+                payload_len: 0,
+            };
+            // Withhold flow-control credit by leaving the stream unread.
+            sender
+                .send_frame(
+                    &header,
+                    &vec![0; remote_assist_protocol::MAX_VIDEO_FRAME_BYTES],
+                )
+                .await?;
+            let mut stream = peer.conn.accept_uni().await?;
+            let code = stream.received_reset().await?;
+            assert_eq!(
+                code,
+                Some(iroh::endpoint::VarInt::from_u32(
+                    super::RESET_CODE_STALE_FRAME
+                ))
+            );
+            sender.flush().await;
+            assert_eq!(sender.stats().frames_dropped_stale, 1);
+            Ok::<(), anyhow::Error>(())
+        })
+        .await??;
+        host.close().await;
+        client.close().await;
+        Ok(())
+    }
+}

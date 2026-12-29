@@ -1,0 +1,48 @@
+[workspace]
+resolver = "2"
+members = [
+    "crates/protocol",
+    "crates/transport",
+    "crates/capture",
+    "crates/codec",
+    "crates/input",
+    "crates/app",
+]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.92"
+license = "MIT OR Apache-2.0"
+
+[workspace.dependencies]
+anyhow = "1"
+base64 = "0.22"
+clap = { version = "4", features = ["derive"] }
+eframe = "0.35.0"
+enigo = "0.6.1"
+iroh = "1.7.0"
+openh264 = "0.9.10"
+parking_lot = "0.12"
+postcard = { version = "1", features = ["alloc"] }
+rand = "0.9"
+serde = { version = "1", features = ["derive"] }
+thiserror = "2"
+tokio = { version = "1", features = ["rt-multi-thread", "macros", "sync", "time", "net", "io-util"] }
+tracing = "0.1"
+tracing-subscriber = { version = "0.3", features = ["env-filter"] }
+x11rb = "0.14.0"
+
+remote-assist-protocol = { path = "crates/protocol" }
+remote-assist-transport = { path = "crates/transport" }
+remote-assist-capture = { path = "crates/capture" }
+remote-assist-codec = { path = "crates/codec" }
+remote-assist-input = { path = "crates/input" }
+
+# Keep pixel loops and the bundled C++ codec usable in debug GUI sessions.
+[profile.dev.package.remote-assist-capture]
+opt-level = 2
+[profile.dev.package.remote-assist-codec]
+opt-level = 2
+[profile.dev.package.openh264-sys2]
+opt-level = 2
