@@ -7,6 +7,7 @@ mod history;
 mod identity;
 mod input_map;
 mod latest_frame;
+mod permissions;
 mod render;
 mod session;
 
@@ -147,6 +148,7 @@ fn main() -> anyhow::Result<()> {
 }
 
 struct Desktop {
+    permissions: Option<permissions::Permissions>,
     identity: Option<Arc<identity::Identity>>,
     refreshing: bool,
     resume_host_after_client: bool,
@@ -182,6 +184,7 @@ impl RenderStats {
 impl Desktop {
     fn new(handle: tokio::runtime::Handle, opts: Options) -> Self {
         Self {
+            permissions: permissions::Permissions::detect(),
             resume_host_after_client: false,
             identity: identity::Identity::desktop().ok(),
             refreshing: false,

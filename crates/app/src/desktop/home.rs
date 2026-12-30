@@ -1,4 +1,5 @@
 use super::*;
+use crate::permissions::{Pane, Permissions};
 
 impl Desktop {
     pub(super) fn home(&mut self, ui: &mut Ui, t: &SessionTelemetry, p: &Palette) {
@@ -315,6 +316,10 @@ impl Desktop {
                 Some(false)
             }
         }
+        if let Some(status) = self.permissions.filter(|s| s.missing()) {
+            self.permission_card(ui, p, bottom, w, status);
+            return;
+        }
         let cw = (w - 24.) / 3.;
         for (i, (symbol, name, value)) in [
             (Icon::Network, "中继与网络", mode.to_owned()),
@@ -359,5 +364,59 @@ impl Desktop {
                 }
             }
         }
+    }
+
+    fn permission_card(&mut self, ui: &mut Ui, p: &Palette, y: f32, w: f32, status: Permissions) {
+        fill(ui, rect(ui, 0., y, w, 76.), 10., p.card);
+        let access = |granted| {
+            if granted {
+                ("已授权", p.ok)
+            } else {
+                ("未授权", RED)
+            }
+        };
+        for (x, name, granted, action, pane) in [
+            (
+                12.,
+                "录屏与系统录音",
+                status.screen,
+                "打开录屏设置",
+                Pane::Screen,
+            ),
+            (
+                w * 0.42,
+                "辅助功能",
+                status.accessibility,
+                "打开辅助功能设置",
+                Pane::Accessibility,
+            ),
+        ] {
+            let (state, color) = access(granted);
+            let name_rect = label(ui, x, y + 14., name, 13., p.text);
+            label(ui, x + name_rect.width() + 8., y + 14., state, 12., color);
+            let r = rect(ui, x - 4., y + 24., 128., 23.);
+            let response = hit(ui, r, action);
+            if response.hovered() {
+                fill(ui, r, 5., p.tint);
+            }
+            label(ui, x, y + 35., action, 13., p.accent);
+            if response.clicked() && !pane.open() {
+                self.ui.notify("无法打开系统设置，请手动前往隐私与安全性");
+            }
+        }
+        if button(ui, rect(ui, w - 104., y + 9., 92., 32.), "重新检测", BLUE) {
+            self.permissions = Permissions::detect();
+            if self.permissions.is_some_and(|s| !s.missing()) {
+                self.ui.notify("权限已就绪，录屏授权后请重启 NearDesk");
+            }
+        }
+        label(
+            ui,
+            12.,
+            y + 60.,
+            "授权录屏后请重启应用。重装后仍缺权限，请先点减号移除旧条目再添加。",
+            12.,
+            p.sub,
+        );
     }
 }
