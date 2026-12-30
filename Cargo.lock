@@ -3336,6 +3336,84 @@ dependencies = [
 ]
 
 [[package]]
+name = "neardesk-app"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "arboard",
+ "bytemuck",
+ "clap",
+ "eframe",
+ "iroh",
+ "neardesk-capture",
+ "neardesk-codec",
+ "neardesk-input",
+ "neardesk-protocol",
+ "neardesk-transport",
+ "parking_lot",
+ "rand 0.9.5",
+ "tokio",
+ "tracing",
+ "tracing-subscriber",
+ "x11rb 0.14.0",
+]
+
+[[package]]
+name = "neardesk-capture"
+version = "0.1.0"
+dependencies = [
+ "neardesk-protocol",
+ "screencapturekit",
+ "thiserror 2.0.27",
+ "tracing",
+ "windows-capture",
+ "x11rb 0.14.0",
+]
+
+[[package]]
+name = "neardesk-codec"
+version = "0.1.0"
+dependencies = [
+ "neardesk-capture",
+ "neardesk-protocol",
+ "openh264",
+ "thiserror 2.0.27",
+ "tracing",
+]
+
+[[package]]
+name = "neardesk-input"
+version = "0.1.0"
+dependencies = [
+ "enigo",
+ "neardesk-protocol",
+ "thiserror 2.0.27",
+ "tracing",
+]
+
+[[package]]
+name = "neardesk-protocol"
+version = "0.1.0"
+dependencies = [
+ "base64 0.22.1",
+ "postcard",
+ "serde",
+ "thiserror 2.0.27",
+]
+
+[[package]]
+name = "neardesk-transport"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "iroh",
+ "neardesk-protocol",
+ "thiserror 2.0.27",
+ "tokio",
+ "tracing",
+]
+
+[[package]]
 name = "netdev"
 version = "0.48.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -4571,84 +4649,6 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "00939c5c526a1b4054ef8d9d96b3f92227f08ca355965e986741b556eda6d289"
 dependencies = [
  "rustix 0.38.44",
-]
-
-[[package]]
-name = "remote-assist-app"
-version = "0.1.0"
-dependencies = [
- "anyhow",
- "arboard",
- "bytemuck",
- "clap",
- "eframe",
- "iroh",
- "parking_lot",
- "rand 0.9.5",
- "remote-assist-capture",
- "remote-assist-codec",
- "remote-assist-input",
- "remote-assist-protocol",
- "remote-assist-transport",
- "tokio",
- "tracing",
- "tracing-subscriber",
- "x11rb 0.14.0",
-]
-
-[[package]]
-name = "remote-assist-capture"
-version = "0.1.0"
-dependencies = [
- "remote-assist-protocol",
- "screencapturekit",
- "thiserror 2.0.27",
- "tracing",
- "windows-capture",
- "x11rb 0.14.0",
-]
-
-[[package]]
-name = "remote-assist-codec"
-version = "0.1.0"
-dependencies = [
- "openh264",
- "remote-assist-capture",
- "remote-assist-protocol",
- "thiserror 2.0.27",
- "tracing",
-]
-
-[[package]]
-name = "remote-assist-input"
-version = "0.1.0"
-dependencies = [
- "enigo",
- "remote-assist-protocol",
- "thiserror 2.0.27",
- "tracing",
-]
-
-[[package]]
-name = "remote-assist-protocol"
-version = "0.1.0"
-dependencies = [
- "base64 0.22.1",
- "postcard",
- "serde",
- "thiserror 2.0.27",
-]
-
-[[package]]
-name = "remote-assist-transport"
-version = "0.1.0"
-dependencies = [
- "anyhow",
- "iroh",
- "remote-assist-protocol",
- "thiserror 2.0.27",
- "tokio",
- "tracing",
 ]
 
 [[package]]

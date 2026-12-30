@@ -1,8 +1,8 @@
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 
+use neardesk_codec::DecodedFrame;
 use parking_lot::Mutex;
-use remote_assist_codec::DecodedFrame;
 
 /// Bounded capacity-1 latest-frame-wins queue bridging the video decoder and GPU renderer.
 ///
@@ -60,8 +60,8 @@ impl LatestFrameSlot {
 
 #[cfg(test)]
 mod tests {
-    use remote_assist_codec::DecodedFrame;
-    use remote_assist_protocol::{ColorSpace, PixelFormat};
+    use neardesk_codec::DecodedFrame;
+    use neardesk_protocol::{ColorSpace, PixelFormat};
 
     use super::LatestFrameSlot;
 

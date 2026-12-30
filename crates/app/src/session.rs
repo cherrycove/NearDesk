@@ -3,18 +3,16 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
 use crate::flow::{Abr, Activity};
-use parking_lot::Mutex;
-use rand::RngCore;
-use remote_assist_capture::create_capturer;
-use remote_assist_codec::{EncoderConfig, hw::Registry};
-use remote_assist_input::{DisplayGeometry, EnigoInjector, SafeInputInjector};
-use remote_assist_protocol::{
+use neardesk_capture::create_capturer;
+use neardesk_codec::{EncoderConfig, hw::Registry};
+use neardesk_input::{DisplayGeometry, EnigoInjector, SafeInputInjector};
+use neardesk_protocol::{
     CodecKind, ConnectionTicket, ControlMessage, HandshakeRequest, HandshakeResponse, InputEvent,
     KeyframeReason, PROTOCOL_VERSION, PixelFormat, VideoFrameHeader, negotiate_session,
 };
-use remote_assist_transport::{
-    ConnectionPathKind, RelaySelection, TransportConfig, TransportEndpoint,
-};
+use neardesk_transport::{ConnectionPathKind, RelaySelection, TransportConfig, TransportEndpoint};
+use parking_lot::Mutex;
+use rand::RngCore;
 use tokio::sync::{mpsc, watch};
 
 use crate::latest_frame::LatestFrameSlot;
@@ -153,12 +151,12 @@ impl SessionTelemetry {
     }
     // Check the grant under the same lock as native injection. A revoked
     // grant cannot be reused even after the host re-enables control.
-    fn inject<I: remote_assist_input::InputInjector>(
+    fn inject<I: neardesk_input::InputInjector>(
         &self,
         epoch: u64,
         backend: &mut SafeInputInjector<I>,
         ev: &InputEvent,
-    ) -> Result<(), remote_assist_input::InputError> {
+    ) -> Result<(), neardesk_input::InputError> {
         if self.authorized(epoch) {
             backend.handle_event(ev)
         } else {
@@ -226,8 +224,7 @@ impl ActiveSession {
             if t.authorized(t.host_epoch) {
                 let event = match event {
                     InputEvent::Key { code, pressed } if t.mapping => InputEvent::Key {
-                        code: remote_assist_input::ModifierTracker::new(true)
-                            .process_key(code, pressed),
+                        code: neardesk_input::ModifierTracker::new(true).process_key(code, pressed),
                         pressed,
                     },
                     other => other,
@@ -343,8 +340,7 @@ pub fn start_host_session(
             .await
             {
                 tracing::warn!("host peer session ended: {e}");
-                if e.is::<remote_assist_capture::CaptureError>()
-                    || e.is::<remote_assist_input::InputError>()
+                if e.is::<neardesk_capture::CaptureError>() || e.is::<neardesk_input::InputError>()
                 {
                     let mut t = tel_clone.lock();
                     t.ticket = None;
@@ -403,7 +399,7 @@ async fn await_consent(telemetry: &Mutex<SessionTelemetry>, limit: Duration) -> 
 }
 
 async fn run_host_peer_loop(
-    session: &mut remote_assist_transport::TransportSession,
+    session: &mut neardesk_transport::TransportSession,
     expected_token: [u8; 16],
     opts: &HostOptions,
     telemetry: Arc<Mutex<SessionTelemetry>>,
@@ -455,10 +451,10 @@ async fn run_host_peer_loop(
     }
     let options = opts.clone();
     let (mut capturer, registry) = tokio::task::spawn_blocking(move || {
-        let cap: Box<dyn remote_assist_capture::ScreenCapturer> =
+        let cap: Box<dyn neardesk_capture::ScreenCapturer> =
             if options.static_pattern && options.force_synthetic {
                 Box::new(
-                    remote_assist_capture::SyntheticCapturer::new(
+                    neardesk_capture::SyntheticCapturer::new(
                         options.synthetic_width,
                         options.synthetic_height,
                     )
@@ -576,7 +572,7 @@ async fn run_host_peer_loop(
     let refresh = on_repaint.clone();
     let mut stop_input = shutdown_rx.clone();
     ctrl_task.spawn(async move {
-        let mut portal_keys = remote_assist_input::ModifierTracker::new(swap_cmd_ctrl);
+        let mut portal_keys = neardesk_input::ModifierTracker::new(swap_cmd_ctrl);
         let mut reader = tokio::task::JoinSet::new();
         let (incoming, mut messages) = mpsc::channel(16);
         reader.spawn(async move {
@@ -726,7 +722,7 @@ async fn run_host_peer_loop(
     let mut software_active = false;
     let mut encoder = registry.encoder(profile, enc_cfg)?;
     let mut gate = Activity::default();
-    let mut window = remote_assist_transport::video::AckWindow::default();
+    let mut window = neardesk_transport::video::AckWindow::default();
     let mut bitrate = None;
     let mut abr = Abr::new(enc_cfg.bitrate_bps);
     let mut seq = 0;
@@ -765,11 +761,9 @@ async fn run_host_peer_loop(
                 // Preflight the actual target dimensions before touching the old capture.
                 let result = tokio::task::spawn_blocking(move || {
                     let mut candidate = factory.encoder(profile, next_cfg)?;
-                    let mut test = remote_assist_capture::SyntheticCapturer::new(
-                        next_cfg.width,
-                        next_cfg.height,
-                    );
-                    let f = remote_assist_capture::ScreenCapturer::capture_frame(&mut test)?;
+                    let mut test =
+                        neardesk_capture::SyntheticCapturer::new(next_cfg.width, next_cfg.height);
+                    let f = neardesk_capture::ScreenCapturer::capture_frame(&mut test)?;
                     anyhow::ensure!(candidate.encode(&f)?.is_some(), "empty switch probe");
                     factory
                         .encoder(profile, next_cfg)
@@ -991,7 +985,7 @@ pub fn start_client_session(
         let req = HandshakeRequest {
             protocol_version: PROTOCOL_VERSION,
             session_token: ticket.session_token,
-            client_name: "remote-assist-client".to_string(),
+            client_name: "neardesk-client".to_string(),
             capabilities: registry.capabilities(),
         };
         if let Err(e) = ctrl_send
@@ -1050,8 +1044,7 @@ pub fn start_client_session(
             let mut t = tel_clone.lock();
             t.state = ConnectionState::Connected;
             t.mapping = opts.mapping.unwrap_or(
-                (params.host_os == remote_assist_protocol::HostOs::MacOs)
-                    != cfg!(target_os = "macos"),
+                (params.host_os == neardesk_protocol::HostOs::MacOs) != cfg!(target_os = "macos"),
             );
             let _ = preferences.send(ControlMessage::ClipboardPreference {
                 epoch: t.client_epoch,
@@ -1161,7 +1154,7 @@ pub fn start_client_session(
             }
         };
 
-        let (queue, packets) = mpsc::channel::<remote_assist_transport::ReceivedVideoFrame>(2);
+        let (queue, packets) = mpsc::channel::<neardesk_transport::ReceivedVideoFrame>(2);
         let metrics = tel_clone.clone();
         let repaint = on_repaint.clone();
         let worker = tokio::task::spawn_blocking(move || {
@@ -1248,12 +1241,12 @@ pub fn start_client_session(
 }
 
 fn encode_with_fallback(
-    encoder: &mut Box<dyn remote_assist_codec::VideoEncoder>,
-    frame: &remote_assist_capture::CapturedFrame,
+    encoder: &mut Box<dyn neardesk_codec::VideoEncoder>,
+    frame: &neardesk_capture::CapturedFrame,
     mut cfg: EncoderConfig,
     downgrade: bool,
     software_active: &mut bool,
-) -> Result<Option<remote_assist_codec::EncodedFrame>, remote_assist_codec::CodecError> {
+) -> Result<Option<neardesk_codec::EncodedFrame>, neardesk_codec::CodecError> {
     if !downgrade {
         match encoder.encode(frame) {
             Ok(packet) => return Ok(packet),
@@ -1269,8 +1262,8 @@ fn encode_with_fallback(
 
 const SOFTWARE: (CodecKind, PixelFormat) = (CodecKind::H264, PixelFormat::Nv12);
 fn decode_loop(
-    mut packets: mpsc::Receiver<remote_assist_transport::ReceivedVideoFrame>,
-    mut decoder: Box<dyn remote_assist_codec::VideoDecoder>,
+    mut packets: mpsc::Receiver<neardesk_transport::ReceivedVideoFrame>,
+    mut decoder: Box<dyn neardesk_codec::VideoDecoder>,
     metrics: Arc<Mutex<SessionTelemetry>>,
     latest_frame: LatestFrameSlot,
     recovery_tx: mpsc::UnboundedSender<ControlMessage>,
@@ -1313,7 +1306,7 @@ fn decode_loop(
             }
             continue;
         }
-        let encoded = remote_assist_codec::EncodedFrame {
+        let encoded = neardesk_codec::EncodedFrame {
             seq: pkt.header.seq,
             timestamp_us: pkt.header.timestamp_us,
             width: pkt.header.width,
@@ -1364,7 +1357,7 @@ fn decode_loop(
         }
     }
 }
-fn geometry_for(d: &remote_assist_capture::DisplayInfo) -> DisplayGeometry {
+fn geometry_for(d: &neardesk_capture::DisplayInfo) -> DisplayGeometry {
     let scale = if cfg!(target_os = "macos") {
         d.scale_factor.max(1.)
     } else {
@@ -1381,10 +1374,10 @@ fn geometry_for(d: &remote_assist_capture::DisplayInfo) -> DisplayGeometry {
 // Native capture sources deliver BGRA. Respect the negotiated display size
 // and the platform stride even when the encoder cannot consume either directly.
 fn fit_frame(
-    mut f: remote_assist_capture::CapturedFrame,
+    mut f: neardesk_capture::CapturedFrame,
     w: u32,
     h: u32,
-) -> anyhow::Result<remote_assist_capture::CapturedFrame> {
+) -> anyhow::Result<neardesk_capture::CapturedFrame> {
     let stride = w as usize * 4;
     if (f.width, f.height, f.stride) == (w, h, stride) {
         return Ok(f);
@@ -1418,8 +1411,8 @@ mod tests {
 
     #[test]
     fn revoked_epoch_drops_keys_and_pointer_and_releases() {
-        use remote_assist_input::{MockInjector, RecordedAction};
-        use remote_assist_protocol::PhysicalKey::ControlLeft;
+        use neardesk_input::{MockInjector, RecordedAction};
+        use neardesk_protocol::PhysicalKey::ControlLeft;
         let mut backend = SafeInputInjector::new(
             MockInjector::default(),
             DisplayGeometry::new(0, 0, 100, 100),
@@ -1460,7 +1453,7 @@ mod tests {
 
     #[tokio::test]
     async fn decisions_and_mapping_order() {
-        use remote_assist_protocol::PhysicalKey;
+        use neardesk_protocol::PhysicalKey;
         let (tx, mut rx) = mpsc::unbounded_channel();
         let active = ActiveSession {
             telemetry: Default::default(),
@@ -1525,7 +1518,7 @@ mod tests {
 
     #[test]
     fn encoder_failure_retries_same_capture_as_software_idr() -> anyhow::Result<()> {
-        use remote_assist_capture::{ScreenCapturer, SyntheticCapturer};
+        use neardesk_capture::{ScreenCapturer, SyntheticCapturer};
         let mut frame = SyntheticCapturer::new(320, 180).capture_frame()?;
         frame.timestamp_us = 9876;
         // A stale encoder with the old dimensions deterministically fails.
@@ -1754,7 +1747,7 @@ mod tests {
             host.set_control(true);
             assert!(!host.snapshot().authorized(old));
             client.send_input(InputEvent::Key {
-                code: remote_assist_protocol::PhysicalKey::ControlLeft,
+                code: neardesk_protocol::PhysicalKey::ControlLeft,
                 pressed: true,
             });
             client.request_keyframe(KeyframeReason::Manual);

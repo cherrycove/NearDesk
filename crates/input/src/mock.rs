@@ -1,4 +1,4 @@
-use remote_assist_protocol::{MouseButton, PhysicalKey};
+use neardesk_protocol::{MouseButton, PhysicalKey};
 
 use crate::{InputError, InputInjector};
 

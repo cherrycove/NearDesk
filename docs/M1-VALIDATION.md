@@ -1,5 +1,7 @@
 # M1 本机验收记录
 
+> 更名前的历史记录。原始命令、日志和路径按当时环境保留。当前操作请参阅 [NearDesk 使用指南](USER-GUIDE.md)和[打包说明](PACKAGING.md)。
+
 2026-12-29，代码提交 `d9b1702`。环境为 Ubuntu 24.04.2 LTS x86_64、Rust/Cargo 1.93.0、GCC/G++ 13.3、Docker Compose v2.38.2。没有安装 FFmpeg 和 PipeWire 开发头、clang、cmake、nasm 或 yasm。
 
 ## 构建与检查

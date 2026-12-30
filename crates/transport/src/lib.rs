@@ -1,4 +1,4 @@
-//! QUIC / iroh P2P + self-hosted Relay transport layer for `remote-assist`.
+//! QUIC / iroh P2P + self-hosted Relay transport layer for `neardesk`.
 //!
 //! Architecture:
 //! - Reliable bidirectional QUIC stream for handshake, input events, RTT pings, and PLI requests.
@@ -14,7 +14,7 @@ use std::time::Duration;
 
 use iroh::endpoint::presets;
 use iroh::{Endpoint, EndpointAddr, EndpointId, RelayMode, RelayUrl, TransportAddr};
-use remote_assist_protocol::{ConnectionTicket, REMOTE_ASSIST_ALPN};
+use neardesk_protocol::{ConnectionTicket, NEARDESK_ALPN};
 
 pub mod control;
 pub mod video;
@@ -47,7 +47,7 @@ pub enum TransportError {
     StreamIo(String),
 
     #[error("protocol error: {0}")]
-    Protocol(#[from] remote_assist_protocol::ProtocolError),
+    Protocol(#[from] neardesk_protocol::ProtocolError),
 
     #[error("connection closed")]
     Closed,
@@ -114,7 +114,7 @@ pub struct ConnectionStats {
     pub rtt_ms: Option<f32>,
 }
 
-/// Managed iroh QUIC endpoint capable of hosting or dialing remote-assist sessions.
+/// Managed iroh QUIC endpoint capable of hosting or dialing neardesk sessions.
 pub struct TransportEndpoint {
     endpoint: Endpoint,
     config: TransportConfig,
@@ -127,13 +127,13 @@ impl TransportEndpoint {
         let mut configured_relays = Vec::new();
         let endpoint = match &config.relay {
             RelaySelection::DefaultPublic => Endpoint::builder(presets::N0)
-                .alpns(vec![REMOTE_ASSIST_ALPN.to_vec()])
+                .alpns(vec![NEARDESK_ALPN.to_vec()])
                 .bind()
                 .await
                 .map_err(|e| TransportError::Bind(e.to_string()))?,
             RelaySelection::Disabled => Endpoint::builder(presets::Minimal)
                 .relay_mode(RelayMode::Disabled)
-                .alpns(vec![REMOTE_ASSIST_ALPN.to_vec()])
+                .alpns(vec![NEARDESK_ALPN.to_vec()])
                 .bind()
                 .await
                 .map_err(|e| TransportError::Bind(e.to_string()))?,
@@ -160,7 +160,7 @@ impl TransportEndpoint {
                 }
                 builder
                     .relay_mode(RelayMode::custom(parsed))
-                    .alpns(vec![REMOTE_ASSIST_ALPN.to_vec()])
+                    .alpns(vec![NEARDESK_ALPN.to_vec()])
                     .bind()
                     .await
                     .map_err(|e| TransportError::Bind(e.to_string()))?
@@ -259,7 +259,7 @@ impl TransportEndpoint {
         let endpoint_addr = EndpointAddr::from_parts(peer_id, addrs);
         let conn = self
             .endpoint
-            .connect(endpoint_addr, REMOTE_ASSIST_ALPN)
+            .connect(endpoint_addr, NEARDESK_ALPN)
             .await
             .map_err(|e| TransportError::Connect(e.to_string()))?;
 
@@ -406,7 +406,7 @@ impl ConnectionStatsHandle {
 mod tests {
     use std::time::Duration;
 
-    use remote_assist_protocol::{
+    use neardesk_protocol::{
         CodecKind, ConnectionTicket, ControlMessage, InputEvent, PixelFormat, VideoFrameHeader,
     };
 
@@ -683,10 +683,7 @@ mod tests {
             };
             // Withhold flow-control credit by leaving the stream unread.
             sender
-                .send_frame(
-                    &header,
-                    &vec![0; remote_assist_protocol::MAX_VIDEO_FRAME_BYTES],
-                )
+                .send_frame(&header, &vec![0; neardesk_protocol::MAX_VIDEO_FRAME_BYTES])
                 .await?;
             let mut stream = peer.conn.accept_uni().await?;
             // A delta frame cannot displace the only IDR. A stuck IDR

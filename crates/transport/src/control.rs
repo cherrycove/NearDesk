@@ -1,5 +1,5 @@
 use iroh::endpoint::{RecvStream, SendStream};
-use remote_assist_protocol::{
+use neardesk_protocol::{
     ControlMessage, MAX_CONTROL_MESSAGE_BYTES, ProtocolError, decode_control_message,
     encode_control_message,
 };

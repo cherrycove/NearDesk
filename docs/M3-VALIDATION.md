@@ -1,5 +1,7 @@
 # M3 验证记录
 
+> 更名前的历史记录。原始命令、日志和路径按当时环境保留。当前操作请参阅 [NearDesk 使用指南](USER-GUIDE.md)和[打包说明](PACKAGING.md)。
+
 ## 基准与环境
 
 本地仓库无远端和上游。确认 main、M2 工作树干净，main 从 fe4f28b 快进两次提交到 56b96c9fafadf8fc0546d78598b7df6607cd0549。在独立分支 liurui/m3-assist-packaging 开发，未将 M3 合入 main。

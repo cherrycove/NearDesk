@@ -2,8 +2,8 @@ use eframe::{
     egui, egui_wgpu,
     wgpu::{self, util::DeviceExt},
 };
-use remote_assist_codec::DecodedFrame;
-use remote_assist_protocol::{ColorSpace, PixelFormat};
+use neardesk_codec::DecodedFrame;
+use neardesk_protocol::{ColorSpace, PixelFormat};
 
 #[derive(Clone)]
 struct Draw {
@@ -170,13 +170,11 @@ impl Video {
 
 #[cfg(all(test, feature = "hwcodec"))]
 #[tokio::test]
-#[ignore = "requires RA_HW=reference, FFmpeg libx264/libx265 and a wgpu adapter"]
+#[ignore = "requires NEARDESK_HW=reference, FFmpeg libx264/libx265 and a wgpu adapter"]
 async fn negotiated_444_to_shader() -> anyhow::Result<()> {
-    use remote_assist_capture::{ScreenCapturer, SyntheticCapturer};
-    use remote_assist_codec::{EncoderConfig, hw::Registry};
-    use remote_assist_protocol::{
-        CodecKind, HandshakeRequest, PROTOCOL_VERSION, negotiate_session,
-    };
+    use neardesk_capture::{ScreenCapturer, SyntheticCapturer};
+    use neardesk_codec::{EncoderConfig, hw::Registry};
+    use neardesk_protocol::{CodecKind, HandshakeRequest, PROTOCOL_VERSION, negotiate_session};
     let registry = Registry::probe(320, 180);
     let caps = registry.capabilities();
     let adapter = wgpu::Instance::default()

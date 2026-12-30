@@ -1,5 +1,7 @@
 # 本机与自建 iroh-relay 1.7.0
 
+NearDesk 使用镜像 `neardesk-iroh-relay:1.7.0`，容器名为 `neardesk-iroh-relay-dev` 或 `neardesk-iroh-relay-prod`。升级时先确认旧服务已释放端口，在原部署目录保留 `data/`、`certs/` 与自定义 TOML 配置。
+
 ## HTTP 联调
 
 在仓库根目录运行。以下命令二选一。脚本优先使用 PATH 中的 iroh-relay，未安装时调用 Docker Compose。Compose 从 Dockerfile 构建固定版本，首次构建需访问 Docker Hub 和 crates.io。
@@ -17,7 +19,7 @@ docker compose -f deploy/iroh-relay/docker-compose.yml --profile dev up -d
 
 ```bash
 curl -f http://127.0.0.1:3340/healthz
-cargo run -p remote-assist-app -- --headless-loopback-bench --relay-url http://127.0.0.1:3340 --frames 20 --width 640 --height 360
+cargo run -p neardesk-app -- --headless-loopback-bench --relay-url http://127.0.0.1:3340 --frames 20 --width 640 --height 360
 docker compose -f deploy/iroh-relay/docker-compose.yml --profile dev down
 ```
 

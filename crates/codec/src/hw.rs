@@ -3,7 +3,7 @@
 use crate::{
     CodecError, EncoderConfig, OpenH264Decoder, OpenH264Encoder, VideoDecoder, VideoEncoder,
 };
-use remote_assist_protocol::{Capabilities, CodecKind, PixelFormat};
+use neardesk_protocol::{Capabilities, CodecKind, PixelFormat};
 type Profile = (CodecKind, PixelFormat);
 
 #[cfg(feature = "hwcodec")]
@@ -18,7 +18,7 @@ pub struct Registry {
 impl Registry {
     pub fn probe(width: u32, height: u32) -> Self {
         #[cfg(feature = "hwcodec")]
-        if std::env::var("RA_HW").as_deref() != Ok("off") {
+        if crate::setting!("HW").as_deref() != Ok("off") {
             use std::{
                 sync::{Mutex, OnceLock},
                 time::Instant,

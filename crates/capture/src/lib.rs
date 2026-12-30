@@ -4,7 +4,7 @@
 //! - macOS ScreenCaptureKit backend (`#[cfg(target_os = "macos")]`)
 //! - Windows WGC backend (`#[cfg(target_os = "windows")]`)
 
-use remote_assist_protocol::PixelFormat;
+use neardesk_protocol::PixelFormat;
 
 pub mod synthetic;
 
@@ -70,9 +70,7 @@ pub struct CapturedFrame {
 /// Unified screen capture trait implemented by every platform backend and `SyntheticCapturer`.
 pub trait ScreenCapturer: Send {
     /// Present only for a user-approved RemoteDesktop portal session.
-    fn portal_input(
-        &self,
-    ) -> Option<std::sync::mpsc::SyncSender<remote_assist_protocol::InputEvent>> {
+    fn portal_input(&self) -> Option<std::sync::mpsc::SyncSender<neardesk_protocol::InputEvent>> {
         None
     }
 

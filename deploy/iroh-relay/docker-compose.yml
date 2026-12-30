@@ -1,9 +1,9 @@
 services:
   iroh-relay-dev:
     build: .
-    image: remote-assist-iroh-relay:1.7.0
+    image: neardesk-iroh-relay:1.7.0
     pull_policy: build
-    container_name: remote-assist-iroh-relay-dev
+    container_name: neardesk-iroh-relay-dev
     restart: unless-stopped
     command: ["--dev", "--config-path", "/etc/iroh-relay/relay.dev.toml"]
     ports:
@@ -14,9 +14,9 @@ services:
 
   iroh-relay-prod:
     build: .
-    image: remote-assist-iroh-relay:1.7.0
+    image: neardesk-iroh-relay:1.7.0
     pull_policy: build
-    container_name: remote-assist-iroh-relay-prod
+    container_name: neardesk-iroh-relay-prod
     restart: unless-stopped
     command: ["--config-path", "/etc/iroh-relay/relay.prod.toml"]
     ports:

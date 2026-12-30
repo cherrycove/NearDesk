@@ -33,16 +33,16 @@ tracing = "0.1"
 tracing-subscriber = { version = "0.3", features = ["env-filter"] }
 x11rb = "0.14.0"
 
-remote-assist-protocol = { path = "crates/protocol" }
-remote-assist-transport = { path = "crates/transport" }
-remote-assist-capture = { path = "crates/capture" }
-remote-assist-codec = { path = "crates/codec" }
-remote-assist-input = { path = "crates/input" }
+neardesk-protocol = { path = "crates/protocol" }
+neardesk-transport = { path = "crates/transport" }
+neardesk-capture = { path = "crates/capture" }
+neardesk-codec = { path = "crates/codec" }
+neardesk-input = { path = "crates/input" }
 
 # Keep pixel loops and the bundled C++ codec usable in debug GUI sessions.
-[profile.dev.package.remote-assist-capture]
+[profile.dev.package.neardesk-capture]
 opt-level = 2
-[profile.dev.package.remote-assist-codec]
+[profile.dev.package.neardesk-codec]
 opt-level = 2
 [profile.dev.package.openh264-sys2]
 opt-level = 2

@@ -1,8 +1,16 @@
-# remote-assist
+# NearDesk
 
 自用跨平台远程协助工具（Rust 全栈），目标是在 **Windows / macOS / Linux（Ubuntu 26 Wayland & X11）** 上实现**文字锐利清晰 + 低延迟不攒帧**的远程桌面控制体验。
 
 > 架构设计与 M1–M3 里程碑详见 [DESIGN.md](./DESIGN.md)。M2 双机联调、系统后端依赖和性能数据见 [M2 验收记录](docs/M2-VALIDATION.md)。
+
+## 从旧版 M3 升级
+
+[NearDesk 仓库](https://github.com/lrwh/NearDesk)的主分支是 `main`。已有 HTTPS 工作副本可执行 `git remote set-url origin https://github.com/lrwh/NearDesk.git`，SSH 用户使用 `git@github.com:lrwh/NearDesk.git`。
+
+- 产品名为 NearDesk，命令行用 `neardesk`，Rust 包用 `neardesk-*`。请更新启动脚本和快捷方式。macOS 的应用 ID 已改为 `org.neardesk.desktop`，可能需要重新授予录屏和辅助功能权限。
+- 为兼容更名前的 M3 客户端，保留协议 3 的 ALPN `remote-assist/m3/3-stream` 和连接码前缀 `ra3:`。M1 和 M2 的连接码无法用于 M3。各里程碑验证记录保留当时的日志、路径和命令。
+- 环境变量使用 `NEARDESK_` 前缀。未设置时仍读取旧的 `RA_` 前缀，适用于编码设置 `HW`、`DRI`、`OPENH264`、`THREADS`，测试开关 `PREPROBE`、`ISOLATED_X11` 和打包参数 `BIN`、`DIST`。日志建议用 `RUST_LOG=neardesk_codec=info`，旧模块前缀 `remote_assist` 仍可用。
 
 ## Workspace 结构
 
@@ -29,7 +37,7 @@ cargo test --workspace
 ### 2. 无头端到端编解码 + QUIC 传输基准测试
 无需显示器即可验证 `SyntheticCapturer → OpenH264 → iroh QUIC (open_uni) → OpenH264 Decoder → LatestFrameSlot` 全链路吞吐与延迟：
 ```bash
-cargo run --release -p remote-assist-app -- --headless-loopback-bench --frames 60 --width 1280 --height 720
+cargo run --release -p neardesk-app -- --headless-loopback-bench --frames 60 --width 1280 --height 720
 ```
 
 ### 3. 启动本机中继（可选，用于跨网段/NAT 联调）
@@ -41,16 +49,16 @@ cargo run --release -p remote-assist-app -- --headless-loopback-bench --frames 6
 ### 4. 启动桌面客户端
 - **GUI 模式（默认，内置「共享屏幕 / 远程协助」切换）**：
   ```bash
-  cargo run --release -p remote-assist-app
+  cargo run --release -p neardesk-app
   ```
 - **CLI 直接启动被控端（共享屏幕）**：
   ```bash
-  cargo run --release -p remote-assist-app -- --mode host --relay-url http://127.0.0.1:3340
+  cargo run --release -p neardesk-app -- --mode host --relay-url http://127.0.0.1:3340
   # 有窗口时可用 --synthetic 显示测试图并禁用输入，纯无头请用上方基准命令
   ```
 - **CLI 直接启动主控端（远程协助）**：
   ```bash
-  cargo run --release -p remote-assist-app -- --mode client --relay-url http://127.0.0.1:3340 --ticket ra3:...
+  cargo run --release -p neardesk-app -- --mode client --relay-url http://127.0.0.1:3340 --ticket ra3:...
   ```
 
 桌面默认使用官方中继，传入 `--no-relay` 可限制为直连。基准默认仅直连，指定 `--relay-url` 时强制经过中继。详见[中继健康检查与 TLS 配置](deploy/iroh-relay/README.md)。
@@ -67,11 +75,11 @@ cargo run --release -p remote-assist-app -- --headless-loopback-bench --frames 6
 
 - Ubuntu 26 运行 `./packaging/linux/package-deb.sh`，用 apt 安装本地 deb。
 - macOS 14+ 运行 `ADHOC_SIGN=1 ./packaging/macos/package-app.sh`，省略环境变量可跳过临时签名。
-- Windows PowerShell 运行 `./packaging/windows/package-zip.ps1`，解压后启动 remote-assist.exe。
+- Windows PowerShell 运行 `./packaging/windows/package-zip.ps1`，解压后启动 neardesk.exe。
 
 ## 画质和性能
 
 - 两端使用相同版本。控制协议及 ALPN 已升级，M1 和旧 M2 构建无法与当前版本互通。顶部状态栏可切换显示器，查看接收帧率、渲染提交帧率、码率、丢帧及覆盖数。
-- OpenH264 默认启用四线程流畅模式。可用 `RA_OPENH264=screen` 切换编码策略，用 `RA_THREADS=2` 调节线程数。无变化时停止发送视频，输入或变化会恢复发送。
+- OpenH264 默认启用四线程流畅模式。可用 `NEARDESK_OPENH264=screen` 切换编码策略，用 `NEARDESK_THREADS=2` 调节线程数。无变化时停止发送视频，输入或变化会恢复发送。
 - 硬件编解码与 Wayland 分别由 `hwcodec` 和 `wayland-pipewire` 启用。参阅 [M2 配置与验证](docs/M2-VALIDATION.md) 了解运行时依赖、硬件探测和持久 FFmpeg 的冷启动与稳态性能。
 - [M1 验收记录](docs/M1-VALIDATION.md) 和 [M1 联调步骤](docs/M1-SETUP.md) 保留作历史参考。

@@ -1,5 +1,5 @@
 use eframe::egui;
-use remote_assist_protocol::{MouseButton, PhysicalKey};
+use neardesk_protocol::{MouseButton, PhysicalKey};
 
 /// Maps an `egui::PointerButton` to our protocol [`MouseButton`].
 #[must_use]
@@ -117,7 +117,7 @@ pub fn fit_video_rect(available: egui::Rect, video_w: u32, video_h: u32) -> egui
 }
 
 use crate::session::ActiveSession;
-use remote_assist_protocol::InputEvent;
+use neardesk_protocol::InputEvent;
 
 #[derive(Default)]
 pub struct RemoteInput {

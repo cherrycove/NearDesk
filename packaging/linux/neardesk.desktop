@@ -1,8 +1,8 @@
 [Desktop Entry]
 Type=Application
-Name=Remote Assist
+Name=NearDesk
 Comment=Share a desktop with approval or connect using a ticket
-Exec=/usr/bin/remote-assist
-Icon=remote-assist
+Exec=/usr/bin/neardesk
+Icon=neardesk
 Terminal=false
 Categories=Network;RemoteAccess;

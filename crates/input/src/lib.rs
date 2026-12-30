@@ -3,7 +3,7 @@
 
 use std::collections::BTreeSet;
 
-use remote_assist_protocol::{InputEvent, MouseButton, PhysicalKey};
+use neardesk_protocol::{InputEvent, MouseButton, PhysicalKey};
 
 pub mod enigo_backend;
 pub mod mock;
@@ -276,7 +276,7 @@ impl<I: InputInjector> Drop for SafeInputInjector<I> {
 
 #[cfg(test)]
 mod tests {
-    use remote_assist_protocol::{InputEvent, MouseButton, PhysicalKey};
+    use neardesk_protocol::{InputEvent, MouseButton, PhysicalKey};
 
     use crate::{
         DisplayGeometry, MockInjector, RecordedAction, SafeInputInjector, map_normalized_to_pixel,

@@ -1,5 +1,5 @@
 [package]
-name = "remote-assist-codec"
+name = "neardesk-codec"
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
@@ -12,7 +12,7 @@ hwcodec = []
 
 [dependencies]
 openh264.workspace = true
-remote-assist-capture.workspace = true
-remote-assist-protocol.workspace = true
+neardesk-capture.workspace = true
+neardesk-protocol.workspace = true
 thiserror.workspace = true
 tracing.workspace = true

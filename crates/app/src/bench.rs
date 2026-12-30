@@ -1,14 +1,12 @@
 use std::time::{Duration, Instant};
 
 use anyhow::Result;
-use remote_assist_capture::{ScreenCapturer, SyntheticCapturer};
-use remote_assist_codec::{
-    EncoderConfig, OpenH264Decoder, OpenH264Encoder, VideoDecoder, VideoEncoder,
-};
-use remote_assist_protocol::{
+use neardesk_capture::{ScreenCapturer, SyntheticCapturer};
+use neardesk_codec::{EncoderConfig, OpenH264Decoder, OpenH264Encoder, VideoDecoder, VideoEncoder};
+use neardesk_protocol::{
     CodecKind, ColorSpace, ConnectionTicket, ControlMessage, PixelFormat, VideoFrameHeader,
 };
-use remote_assist_transport::{RelaySelection, TransportConfig, TransportEndpoint};
+use neardesk_transport::{RelaySelection, TransportConfig, TransportEndpoint};
 
 use crate::latest_frame::LatestFrameSlot;
 
@@ -159,7 +157,7 @@ pub async fn run_headless_loopback_bench(opts: BenchOptions) -> Result<BenchRepo
             break;
         };
         let dec_t0 = Instant::now();
-        let encoded = remote_assist_codec::EncodedFrame {
+        let encoded = neardesk_codec::EncodedFrame {
             seq: pkt.header.seq,
             timestamp_us: pkt.header.timestamp_us,
             width: pkt.header.width,

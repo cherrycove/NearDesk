@@ -1,5 +1,5 @@
 [package]
-name = "remote-assist-input"
+name = "neardesk-input"
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
@@ -13,6 +13,6 @@ libei = ["enigo/libei_tokio"]
 
 [dependencies]
 enigo.workspace = true
-remote-assist-protocol.workspace = true
+neardesk-protocol.workspace = true
 thiserror.workspace = true
 tracing.workspace = true

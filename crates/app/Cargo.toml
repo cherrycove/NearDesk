@@ -1,12 +1,12 @@
 [package]
-name = "remote-assist-app"
+name = "neardesk-app"
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
 license.workspace = true
 
 [[bin]]
-name = "remote-assist"
+name = "neardesk"
 path = "src/main.rs"
 
 [dependencies]
@@ -18,18 +18,18 @@ clap.workspace = true
 eframe.workspace = true
 parking_lot.workspace = true
 rand.workspace = true
-remote-assist-capture.workspace = true
-remote-assist-codec.workspace = true
-remote-assist-input.workspace = true
-remote-assist-protocol.workspace = true
-remote-assist-transport.workspace = true
+neardesk-capture.workspace = true
+neardesk-codec.workspace = true
+neardesk-input.workspace = true
+neardesk-protocol.workspace = true
+neardesk-transport.workspace = true
 tokio.workspace = true
 tracing.workspace = true
 tracing-subscriber.workspace = true
 
 [features]
-hwcodec = ["remote-assist-codec/hwcodec"]
-wayland-pipewire = ["remote-assist-capture/wayland-pipewire"]
+hwcodec = ["neardesk-codec/hwcodec"]
+wayland-pipewire = ["neardesk-capture/wayland-pipewire"]
 
 [target.'cfg(target_os = "linux")'.dependencies]
 x11rb.workspace = true

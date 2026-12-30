@@ -1,6 +1,6 @@
 use std::time::Instant;
 
-use remote_assist_protocol::PixelFormat;
+use neardesk_protocol::PixelFormat;
 
 use crate::{CaptureError, CapturedFrame, DisplayInfo, ScreenCapturer};
 
@@ -120,7 +120,7 @@ impl SyntheticCapturer {
                 24,
                 bar_h + 24,
                 2,
-                "REMOTE-ASSIST M1 MVP",
+                "NEARDESK",
                 (0xF8, 0xF4, 0xEE),
             );
             draw_text_8x8(
@@ -320,7 +320,7 @@ fn glyph_5x7(ch: char) -> [u8; 7] {
 
 #[cfg(test)]
 mod tests {
-    use remote_assist_protocol::PixelFormat;
+    use neardesk_protocol::PixelFormat;
 
     use crate::{ScreenCapturer, SyntheticCapturer};
 

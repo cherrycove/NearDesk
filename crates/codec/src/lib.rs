@@ -1,12 +1,23 @@
-//! Low-latency video encoding and decoding abstraction for `remote-assist`.
+//! Low-latency video encoding and decoding abstraction for `neardesk`.
 //!
 //! - Default out-of-the-box backend: Cisco OpenH264 compiled from source via `openh264` crate
 //!   (zero B-frames, `CameraVideoRealTime`, BT.709 VUI, on-demand IDR keyframes, dynamic bitrate).
 //! - Planar GPU-ready decoded output (`NV12` / `YUV444`) so `wgpu` renders directly via WGSL shader.
 //! - Optional `hwcodec` system FFmpeg hardware acceleration (VideoToolbox / NVENC / VAAPI).
 
-use remote_assist_capture::CapturedFrame;
-use remote_assist_protocol::{CodecKind, ColorSpace, PixelFormat};
+use neardesk_capture::CapturedFrame;
+use neardesk_protocol::{CodecKind, ColorSpace, PixelFormat};
+
+// Prefer NearDesk settings, including explicit empty values.
+macro_rules! setting {
+    ($key:literal) => {
+        match std::env::var(concat!("NEARDESK_", $key)) {
+            Err(std::env::VarError::NotPresent) => std::env::var(concat!("RA_", $key)),
+            value => value,
+        }
+    };
+}
+pub(crate) use setting;
 
 pub mod color;
 pub mod hw;

@@ -1,3 +1,5 @@
+use neardesk_capture::CapturedFrame;
+use neardesk_protocol::{CodecKind, ColorSpace, PixelFormat};
 use openh264::OpenH264API;
 use openh264::decoder::{Decoder, DecoderConfig};
 use openh264::encoder::{
@@ -5,8 +7,6 @@ use openh264::encoder::{
     IntraFramePeriod, QpRange, RateControlMode, SpsPpsStrategy, UsageType, VuiConfig,
 };
 use openh264::formats::{YUVSlices, YUVSource};
-use remote_assist_capture::CapturedFrame;
-use remote_assist_protocol::{CodecKind, ColorSpace, PixelFormat};
 
 use crate::color::{bgra_to_i420_bt709, strided_i420_to_nv12};
 use crate::{CodecError, DecodedFrame, EncodedFrame, EncoderConfig, VideoDecoder, VideoEncoder};
@@ -62,13 +62,13 @@ fn build_oh264_encoder(settings: EncoderConfig) -> Result<Encoder, CodecError> {
         ColorSpace::Bt709Full => VuiConfig::bt709_full(),
     };
     let cfg = Oh264Config::new()
-        .usage_type(if std::env::var("RA_OPENH264").as_deref() == Ok("screen") {
+        .usage_type(if crate::setting!("OPENH264").as_deref() == Ok("screen") {
             UsageType::ScreenContentRealTime
         } else {
             UsageType::CameraVideoRealTime
         })
         .num_threads(
-            std::env::var("RA_THREADS")
+            crate::setting!("THREADS")
                 .ok()
                 .and_then(|v| v.parse::<u16>().ok())
                 .unwrap_or(4)
@@ -267,8 +267,8 @@ impl VideoDecoder for OpenH264Decoder {
 
 #[cfg(test)]
 mod tests {
-    use remote_assist_capture::{ScreenCapturer, SyntheticCapturer};
-    use remote_assist_protocol::{ColorSpace, PixelFormat};
+    use neardesk_capture::{ScreenCapturer, SyntheticCapturer};
+    use neardesk_protocol::{ColorSpace, PixelFormat};
 
     use crate::{EncoderConfig, OpenH264Decoder, OpenH264Encoder, VideoDecoder, VideoEncoder};
 

@@ -9,8 +9,8 @@ mod session;
 use clap::{Parser, ValueEnum};
 use eframe::egui;
 use latest_frame::LatestFrameSlot;
-use remote_assist_protocol::KeyframeReason;
-use remote_assist_transport::RelaySelection;
+use neardesk_protocol::KeyframeReason;
+use neardesk_transport::RelaySelection;
 use session::{ActiveSession, ClientOptions, HostOptions};
 use std::sync::Arc;
 
@@ -21,7 +21,10 @@ enum Mode {
 }
 
 #[derive(Parser)]
-#[command(about = "Share your desktop or connect using a private ticket")]
+#[command(
+    name = "neardesk",
+    about = "Share your desktop or connect using a private ticket"
+)]
 struct Options {
     #[arg(long)]
     mode: Option<Mode>,
@@ -62,7 +65,16 @@ fn main() -> anyhow::Result<()> {
     let opts = Options::parse();
     tracing_subscriber::fmt()
         .with_env_filter(
-            tracing_subscriber::EnvFilter::try_from_default_env().unwrap_or_else(|_| "warn".into()),
+            std::env::var("RUST_LOG")
+                .ok()
+                // Preserve existing crate-target filters after the rename.
+                .and_then(|filter| {
+                    tracing_subscriber::EnvFilter::try_new(
+                        filter.replace("remote_assist", "neardesk"),
+                    )
+                    .ok()
+                })
+                .unwrap_or_else(|| "warn".into()),
         )
         .init();
     let runtime = tokio::runtime::Runtime::new()?;
@@ -96,6 +108,11 @@ fn main() -> anyhow::Result<()> {
         return Ok(());
     }
     let mut native = eframe::NativeOptions {
+        viewport: egui::ViewportBuilder::default()
+            .with_app_id("neardesk")
+            .with_icon(eframe::icon_data::from_png_bytes(include_bytes!(
+                "../../../packaging/icon.png"
+            ))?),
         renderer: eframe::Renderer::Wgpu,
         ..Default::default()
     };
@@ -105,7 +122,7 @@ fn main() -> anyhow::Result<()> {
     };
     let handle = runtime.handle().clone();
     eframe::run_native(
-        "Remote Assist",
+        "NearDesk",
         native,
         Box::new(move |cc| {
             let mut app = Desktop {
@@ -208,7 +225,7 @@ impl Desktop {
 impl eframe::App for Desktop {
     fn ui(&mut self, ui: &mut egui::Ui, frame: &mut eframe::Frame) {
         let Some(active) = &self.session else {
-            ui.heading("Remote Assist");
+            ui.heading("NearDesk");
             ui.separator();
             ui.label("Relay URL (empty for public relays)");
             ui.text_edit_singleline(self.opts.relay_url.get_or_insert_default());
@@ -344,9 +361,7 @@ impl eframe::App for Desktop {
                             && t.ticket.is_none()
                             && *id != t.selected
                         {
-                            active.send_input(
-                                remote_assist_protocol::InputEvent::ReleaseAllModifiers,
-                            );
+                            active.send_input(neardesk_protocol::InputEvent::ReleaseAllModifiers);
                             active.select_display(*id);
                         }
                     }

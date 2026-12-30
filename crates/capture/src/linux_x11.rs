@@ -1,6 +1,6 @@
 use std::time::Instant;
 
-use remote_assist_protocol::PixelFormat;
+use neardesk_protocol::PixelFormat;
 use x11rb::connection::Connection;
 use x11rb::protocol::randr::ConnectionExt as RandrExt;
 use x11rb::protocol::xproto::{ConnectionExt as XprotoExt, ImageFormat};

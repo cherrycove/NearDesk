@@ -6,7 +6,7 @@
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
-use remote_assist_protocol::PixelFormat;
+use neardesk_protocol::PixelFormat;
 use screencapturekit::prelude::*;
 
 use crate::{CaptureError, CapturedFrame, DisplayInfo, ScreenCapturer, quick_frame_hash};

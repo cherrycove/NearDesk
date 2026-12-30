@@ -1,5 +1,5 @@
 [package]
-name = "remote-assist-capture"
+name = "neardesk-capture"
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
@@ -11,7 +11,7 @@ default = []
 wayland-pipewire = []
 
 [dependencies]
-remote-assist-protocol.workspace = true
+neardesk-protocol.workspace = true
 thiserror.workspace = true
 tracing.workspace = true
 

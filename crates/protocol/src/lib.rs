@@ -1,5 +1,5 @@
 //! Wire protocol, handshake capability negotiation, input/control events,
-//! video frame headers, and compact connection tickets for `remote-assist`.
+//! video frame headers, and compact connection tickets for `neardesk`.
 
 pub mod control;
 pub mod framing;
@@ -22,7 +22,8 @@ pub use video::{CodecKind, PixelFormat, VideoFrameHeader};
 pub const PROTOCOL_VERSION: u16 = 3;
 
 /// ALPN identifier negotiated over iroh QUIC/TLS 1.3.
-pub const REMOTE_ASSIST_ALPN: &[u8] = b"remote-assist/m3/3-stream";
+/// Keep the wire value stable for existing M3 peers.
+pub const NEARDESK_ALPN: &[u8] = b"remote-assist/m3/3-stream";
 
 /// Upper bound for a single framed control message (1 MiB).
 pub const MAX_CONTROL_MESSAGE_BYTES: usize = 1024 * 1024;

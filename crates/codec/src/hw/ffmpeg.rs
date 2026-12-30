@@ -1,6 +1,6 @@
 use super::*;
 use crate::{DecodedFrame, EncodedFrame};
-use remote_assist_capture::CapturedFrame;
+use neardesk_capture::CapturedFrame;
 use std::{
     io::{BufRead, BufReader, Read, Write},
     process::{Command, Stdio},
@@ -108,7 +108,7 @@ impl Pipe {
                             continue;
                         }
                         let n = line.split(',').nth(4)?.trim().parse::<usize>().ok()?;
-                        if !(1..=remote_assist_protocol::MAX_VIDEO_FRAME_BYTES).contains(&n) {
+                        if !(1..=neardesk_protocol::MAX_VIDEO_FRAME_BYTES).contains(&n) {
                             return None;
                         }
                         break n;
@@ -199,7 +199,7 @@ impl Codec {
         ]);
         if let Device::Vaapi(id) = self.device {
             c.arg("-vaapi_device")
-                .arg(std::env::var("RA_DRI").unwrap_or_else(|_| format!("/dev/dri/renderD{id}")));
+                .arg(crate::setting!("DRI").unwrap_or_else(|_| format!("/dev/dri/renderD{id}")));
         }
         c
     }
@@ -471,7 +471,7 @@ fn verified(profile: Profile, device: Device, cfg: EncoderConfig) -> bool {
 }
 pub(super) fn probe(w: u32, h: u32) -> Vec<(Profile, Device)> {
     let cfg = EncoderConfig::low_latency_default(w, h);
-    let devices = if std::env::var("RA_HW").as_deref() == Ok("reference") {
+    let devices = if crate::setting!("HW").as_deref() == Ok("reference") {
         vec![Device::Reference]
     } else if cfg!(target_os = "macos") {
         vec![Device::Apple]
@@ -479,7 +479,7 @@ pub(super) fn probe(w: u32, h: u32) -> Vec<(Profile, Device)> {
         vec![Device::Nvidia]
     } else {
         let mut list = Vec::new();
-        if let Ok(path) = std::env::var("RA_DRI") {
+        if let Ok(path) = crate::setting!("DRI") {
             let node = path
                 .strip_prefix("/dev/dri/renderD")
                 .and_then(|v| v.parse().ok())
@@ -497,7 +497,7 @@ pub(super) fn probe(w: u32, h: u32) -> Vec<(Profile, Device)> {
         }
         list
     };
-    remote_assist_protocol::handshake::PROFILES
+    neardesk_protocol::handshake::PROFILES
         .into_iter()
         .filter_map(|profile| {
             let device = devices
@@ -525,8 +525,11 @@ fn hardware_round_trip() {
 #[test]
 #[ignore = "requires VAAPI HEVC on renderD129"]
 fn sustained_vaapi() {
-    use remote_assist_capture::{ScreenCapturer, SyntheticCapturer};
-    if std::env::var_os("RA_PREPROBE").is_some() {
+    use neardesk_capture::{ScreenCapturer, SyntheticCapturer};
+    if std::env::var_os("NEARDESK_PREPROBE")
+        .or_else(|| std::env::var_os("RA_PREPROBE"))
+        .is_some()
+    {
         let before = Instant::now();
         let registry = Registry::probe(1280, 720);
         assert!(
@@ -614,7 +617,7 @@ fn sustained_vaapi() {
 #[test]
 #[ignore = "requires VAAPI H.264 on renderD129"]
 fn interoperate_with_openh264() {
-    use remote_assist_capture::{ScreenCapturer, SyntheticCapturer};
+    use neardesk_capture::{ScreenCapturer, SyntheticCapturer};
     let mut cap = SyntheticCapturer::new(1280, 720);
     let cfg = EncoderConfig::low_latency_default(1280, 720);
     let make = || {

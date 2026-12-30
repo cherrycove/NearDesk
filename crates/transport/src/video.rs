@@ -5,7 +5,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
 
 use iroh::endpoint::{Connection, VarInt};
-use remote_assist_protocol::{
+use neardesk_protocol::{
     MAX_CONTROL_MESSAGE_BYTES, MAX_VIDEO_FRAME_BYTES, VideoFrameHeader, encode_video_frame,
 };
 use tokio::sync::{mpsc, oneshot};
@@ -297,7 +297,7 @@ async fn read_video_uni_stream(
 }
 
 fn postcard_decode_header(bytes: &[u8]) -> Result<VideoFrameHeader, TransportError> {
-    remote_assist_protocol::framing::decode_video_header(bytes).map_err(TransportError::Protocol)
+    neardesk_protocol::framing::decode_video_header(bytes).map_err(TransportError::Protocol)
 }
 
 fn victim(mut keys: impl Iterator<Item = bool>, incoming_key: bool) -> Option<usize> {
@@ -361,7 +361,7 @@ impl Reorder {
 
 #[test]
 fn reordered_delta_waits_for_idr_and_skips_reset_after_deadline() {
-    use remote_assist_protocol::{CodecKind, PixelFormat};
+    use neardesk_protocol::{CodecKind, PixelFormat};
     let frame = |seq| ReceivedVideoFrame {
         header: VideoFrameHeader {
             seq,

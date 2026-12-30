@@ -1,5 +1,7 @@
 # M2 清晰度与流畅度验收
 
+> 更名前的历史记录。原始命令、日志和路径按当时环境保留。当前操作请参阅 [NearDesk 使用指南](USER-GUIDE.md)和[打包说明](PACKAGING.md)。
+
 本机验证日期为 2026-12-29 至 2026-12-30。基线为本地 main 的 `fe4f28b35b45e5eefe3d36060b977f7a29838987`。本分支为 `liurui/m2-quality-flow`。
 
 ## 2026-12-30 评审修复复验
@@ -139,16 +141,16 @@ done
 
 ### 画质与流畅度
 
-默认 OpenH264 流畅模式为 CameraVideoRealTime、4 线程。用 `RA_OPENH264=screen RA_THREADS=1` 选择屏幕模式和线程数，范围 1–16。桌面帧率上限由 `--fps` 设置，默认 60。可用 `--mode host --synthetic --static-pattern --no-relay` 验证静止和输入唤醒，合成源不注入真实输入。HUD 的编码耗时含色转，渲染 FPS 统计每秒提交的新帧，upload+submit 是 CPU 上传与绘制排队时间，未测 GPU 完成或扫描输出。
+默认 OpenH264 流畅模式为 CameraVideoRealTime、4 线程。用 `NEARDESK_OPENH264=screen NEARDESK_THREADS=1` 选择屏幕模式和线程数，范围 1–16。桌面帧率上限由 `--fps` 设置，默认 60。可用 `--mode host --synthetic --static-pattern --no-relay` 验证静止和输入唤醒，合成源不注入真实输入。HUD 的编码耗时含色转，渲染 FPS 统计每秒提交的新帧，upload+submit 是 CPU 上传与绘制排队时间，未测 GPU 完成或扫描输出。
 
-两端执行 `cargo build --release -p remote-assist-app --features hwcodec`，准备 PATH 中的 ffmpeg 和 ffprobe，用 `RUST_LOG=remote_assist_codec=info` 查看通过试编、码流色度检查和试解的组合。依次匹配 HEVC 444、H.264 444、HEVC NV12、H.264 NV12、OpenH264。硬件路径使用持久 FFmpeg 进程。探测失败或会话编解码报错自动回退，可用 `RA_HW=off` 强制内建软编解。`RA_HW=reference` 专供验证，使用 libx264/libx265，不代表硬件支持。
+两端执行 `cargo build --release -p neardesk-app --features hwcodec`，准备 PATH 中的 ffmpeg 和 ffprobe，用 `RUST_LOG=neardesk_codec=info` 查看通过试编、码流色度检查和试解的组合。依次匹配 HEVC 444、H.264 444、HEVC NV12、H.264 NV12、OpenH264。硬件路径使用持久 FFmpeg 进程。探测失败或会话编解码报错自动回退，可用 `NEARDESK_HW=off` 强制内建软编解。`NEARDESK_HW=reference` 专供验证，使用 libx264/libx265，不代表硬件支持。
 
 - macOS 14+ 在系统设置授权屏幕录制和辅助功能，检查 `ffmpeg -encoders` 中的 h264_videotoolbox、hevc_videotoolbox 和 `ffmpeg -hwaccels`。核对 Retina 点坐标和输出像素比例。实际色度由探测结果决定。
-- Ubuntu 26 安装 FFmpeg、vainfo 和设备对应的 VA 驱动或 NVIDIA 驱动。检查 `vainfo`、`ffmpeg -hwaccels`、`ffmpeg -encoders`。VAAPI 默认依次探测 /dev/dri/renderD128 到 renderD131，可用 `RA_DRI=/dev/dri/renderD129` 选择节点，当前用户需有访问权限。NVENC 要求对应驱动和 CUDA 解码可用。
+- Ubuntu 26 安装 FFmpeg、vainfo 和设备对应的 VA 驱动或 NVIDIA 驱动。检查 `vainfo`、`ffmpeg -hwaccels`、`ffmpeg -encoders`。VAAPI 默认依次探测 /dev/dri/renderD128 到 renderD131，可用 `NEARDESK_DRI=/dev/dri/renderD129` 选择节点，当前用户需有访问权限。NVENC 要求对应驱动和 CUDA 解码可用。
 - Windows 使用含 NVENC/CUDA 的 FFmpeg。检查 WGC 第二屏负坐标、切换后的输入落点和 Win 键。X11 与 Windows 仅在控制窗口聚焦时读取 Super/Win 状态。系统保留快捷键可能被拦截，原生 Wayland 的 egui 输入不提供独立 Super 状态。
 
 ### Ubuntu 26 Wayland
 
-安装与桌面匹配的 xdg-desktop-portal 后端（GNOME 或 KDE）、PipeWire、python3-dbus、python3-gi、gir1.2-gstreamer-1.0、gstreamer1.0-pipewire、gstreamer1.0-plugins-base。检查 `gst-inspect-1.0 pipewiresrc` 及 `systemctl --user status xdg-desktop-portal pipewire`。执行 `cargo run --release -p remote-assist-app --features wayland-pipewire -- --mode host`，连接后在桌面授权窗选择一个显示器并允许键鼠。取消、拒绝和撤销后应终止采集。仅在授权会话内使用 PipeWire 文件描述符和 RemoteDesktop Notify 方法。合成器仅支持 EIS 时，需额外接入 libei。当前 Portal 只共享授权的单个显示器，切换需重新选择，IME 文本未注入。
+安装与桌面匹配的 xdg-desktop-portal 后端（GNOME 或 KDE）、PipeWire、python3-dbus、python3-gi、gir1.2-gstreamer-1.0、gstreamer1.0-pipewire、gstreamer1.0-plugins-base。检查 `gst-inspect-1.0 pipewiresrc` 及 `systemctl --user status xdg-desktop-portal pipewire`。执行 `cargo run --release -p neardesk-app --features wayland-pipewire -- --mode host`，连接后在桌面授权窗选择一个显示器并允许键鼠。取消、拒绝和撤销后应终止采集。仅在授权会话内使用 PipeWire 文件描述符和 RemoteDesktop Notify 方法。合成器仅支持 EIS 时，需额外接入 libei。当前 Portal 只共享授权的单个显示器，切换需重新选择，IME 文本未注入。
 
 X11 保留 RandR + GetImage。XShm 能降低本机大帧传输的复制开销，但需要共享内存生命周期管理及远程 X 回退。XDamage 可以减少静止时读取，仍需处理光标和合成器漏报，建议保留低频全屏校验。本次采用完整内容哈希，静止时仍采集，未测 XShm/XDamage 收益。

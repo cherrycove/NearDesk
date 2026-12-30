@@ -1,22 +1,22 @@
-# Remote Assist 0.1.0 三端 Release 打包说明
+# NearDesk 0.1.0 三端 Release 打包说明
 
 代打包 Mac 版请完成第 1 至 3 节。优先使用 Apple Silicon Mac 生成 arm64 包。Intel Mac 生成 x86_64 包，两者各自只含一个架构。本文提供操作步骤，macOS 构建和真机运行结果需由代打包人确认。
 
 ## 1. 取得并核对源码
 
-请向委托人索取有权访问的 Git 仓库地址，并确认指定分支已可访问。没有远端时，先等委托人提供可访问的仓库。不要把凭据写入 URL。以下命令使用 Bash，Mac 默认使用 zsh 时请先输入 `bash` 再回车。Windows 可用 Git Bash 获取源码。请用新目录，避免混入旧产物。
+请先确认有 [NearDesk 私有仓库](https://github.com/lrwh/NearDesk)的读取权限。Mac 同事请在终端先输入 `bash`，在新目录执行以下命令，再按第 2 节检查 Xcode 并打包。Windows 可用 Git Bash 获取源码。不要把凭据写入 URL。
 
 ```bash
-read -r -p '仓库地址 > ' repo
-git clone --branch main --single-branch "$repo" remote-assist
-cd remote-assist
-git switch --detach 083f331d8cec234f0f887b2f21924d28aabe1432
-git rev-parse HEAD
+git clone --branch main --single-branch https://github.com/lrwh/NearDesk.git NearDesk
+cd NearDesk
+git pull --ff-only
+git rev-parse HEAD origin/main
 git status --short
 grep -E '^(version|rust-version) =' Cargo.toml
+grep 'name = "neardesk-app"' crates/app/Cargo.toml
 ```
 
-如果委托人仅提供文档分支，把克隆命令中的 `main` 换为 `liurui/release-packaging`。切换到验收提交前，请保留本说明的附件或打开网页版本，验收提交本身尚不含本文。确认 HEAD 等于命令中的完整提交号、状态为空、版本为 0.1.0、最低 Rust 为 1.92。任一不符或命令报错，请暂停并核对来源。
+确认两个提交号相同、工作树干净、应用包名为 `neardesk-app`、版本为 0.1.0、最低 Rust 为 1.92。记录本次构建的提交号。任一不符或命令报错，请暂停并核对来源。
 
 三端均需原生 Rust 和 Cargo 1.92 以上（含 1.92，建议 1.93）、C/C++ 编译器。首次构建需联网下载 Cargo.lock 锁定的 crates.io 依赖，不要执行 cargo update。运行时若要用硬件编解码，另备 FFmpeg、ffprobe 和相应驱动。打包无需中继凭据、连接码或屏幕录制权限。
 
@@ -39,12 +39,12 @@ rustc -vV
 cargo --version
 ```
 
-检查通过后，在仓库根目录完整执行下方命令。脚本运行 `cargo build --locked --release -p remote-assist-app --features hwcodec`，部署目标为 macOS 14.0。使用新目录存放此次签名的应用和归档，保留以前的构建。
+检查通过后，在仓库根目录完整执行下方命令。脚本运行 `cargo build --locked --release -p neardesk-app --features hwcodec`，部署目标为 macOS 14.0。使用新目录存放此次签名的应用和归档，保留以前的构建。
 
 ```bash
 (
   set -euo pipefail
-  unset RA_BIN CARGO_BUILD_TARGET CARGO_TARGET_DIR SDKROOT
+  unset NEARDESK_BIN RA_BIN CARGO_BUILD_TARGET CARGO_TARGET_DIR SDKROOT
   export CARGO_TARGET_DIR="$PWD/target"
   arch=$(uname -m)
   case "$arch" in
@@ -56,28 +56,30 @@ cargo --version
   test "$(rustc -vV | awk '/^host:/ {print $2}')" = "$host"
   mkdir -p target/dist
   out=$(mktemp -d "$PWD/target/dist/mac.XXXXXX")
-  RA_DIST="$out" ADHOC_SIGN=1 bash packaging/macos/package-app.sh
+  NEARDESK_DIST="$out" ADHOC_SIGN=1 bash packaging/macos/package-app.sh
   cd "$out"
-  app=RemoteAssist.app
-  bin="$app/Contents/MacOS/remote-assist"
+  app=NearDesk.app
+  bin="$app/Contents/MacOS/neardesk"
   plist="$app/Contents/Info.plist"
   test -x "$bin"
   file "$bin"
   test "$(lipo -archs "$bin")" = "$arch"
   plutil -lint "$plist"
   field() { /usr/libexec/PlistBuddy -c "Print :$1" "$plist"; }
-  test "$(field CFBundleExecutable)" = remote-assist
-  test "$(field CFBundleIdentifier)" = org.remoteassist.desktop
+  test "$(field CFBundleName)" = NearDesk
+  test "$(field CFBundleDisplayName)" = NearDesk
+  test "$(field CFBundleExecutable)" = neardesk
+  test "$(field CFBundleIdentifier)" = org.neardesk.desktop
   test "$(field CFBundlePackageType)" = APPL
   test "$(field CFBundleShortVersionString)" = 0.1.0
   test "$(field CFBundleVersion)" = 0.1.0
   test "$(field LSMinimumSystemVersion)" = 14.0
   test -n "$(field NSScreenCaptureUsageDescription)"
-  test -s "$app/Contents/Resources/RemoteAssist.icns"
+  test -s "$app/Contents/Resources/NearDesk.icns"
   test -s "$app/Contents/Resources/USER-GUIDE.md"
   codesign --verify --deep --strict --verbose=2 "$app"
   codesign -dv --verbose=4 "$app" 2>&1 | grep '^Signature=adhoc'
-  zip="RemoteAssist-0.1.0-macOS-$arch.zip"
+  zip="NearDesk-0.1.0-macOS-$arch.zip"
   ditto -c -k --sequesterRsrc --keepParent "$app" "$zip"
   unzip -tq "$zip"
   shasum -a 256 "$zip" > "$zip.sha256"
@@ -103,19 +105,19 @@ cargo --version
 ```bash
 (
   set -euo pipefail
-  unset RA_BIN CARGO_BUILD_TARGET CARGO_TARGET_DIR
+  unset NEARDESK_BIN RA_BIN CARGO_BUILD_TARGET CARGO_TARGET_DIR
   test "$(dpkg --print-architecture)" = amd64
   bash packaging/linux/package-deb.sh
-  deb=target/dist/remote-assist_0.1.0_amd64.deb
+  deb=target/dist/neardesk_0.1.0_amd64.deb
   dpkg-deb -I "$deb"
   dpkg-deb -c "$deb"
   dir=$(mktemp -d)
   dpkg-deb -x "$deb" "$dir"
-  bin="$dir/usr/bin/remote-assist"
+  bin="$dir/usr/bin/neardesk"
   file "$bin"
   ldd "$bin"
   "$bin" --help
-  RA_HW=off "$bin" --no-relay --headless-loopback-bench --auto-accept --frames 20
+  NEARDESK_HW=off "$bin" --no-relay --headless-loopback-bench --auto-accept --frames 20
   sha256sum "$deb"
 )
 ```
@@ -131,11 +133,11 @@ $ErrorActionPreference = 'Stop'
 Remove-Item Env:CARGO_BUILD_TARGET, Env:CARGO_TARGET_DIR -ErrorAction SilentlyContinue
 rustc -vV
 & .\packaging\windows\package-zip.ps1
-$zip = 'target\dist\RemoteAssist-windows.zip'
+$zip = 'target\dist\NearDesk-windows.zip'
 $dir = Join-Path $env:TEMP ([guid]::NewGuid().ToString())
 Expand-Archive -LiteralPath $zip -DestinationPath $dir
 Get-ChildItem $dir
-$exe = Join-Path $dir 'remote-assist.exe'
+$exe = Join-Path $dir 'neardesk.exe'
 dumpbin /headers $exe | Select-String 'machine'
 dumpbin /dependents $exe
 & $exe --help
@@ -143,4 +145,4 @@ if ($LASTEXITCODE -ne 0) { throw '启动检查失败' }
 Get-FileHash -Algorithm SHA256 $zip
 ```
 
-确认 ZIP 含 remote-assist.exe、README.md 和 USER-GUIDE.md，机器类型为 8664 (x64)。检查依赖是否在目标机可用，尤其是 Visual C++ 运行库。请在干净的目标机解压试运行后再标记已验证。
+确认 ZIP 含 neardesk.exe、README.md 和 USER-GUIDE.md，机器类型为 8664 (x64)。检查依赖是否在目标机可用，尤其是 Visual C++ 运行库。请在干净的目标机解压试运行后再标记已验证。

@@ -266,7 +266,12 @@ fn bidirectional_baseline_limit_and_echo() {
 #[test]
 #[ignore = "run in an isolated Xvfb display only"]
 fn isolated_x11_text() {
-    assert_eq!(std::env::var("RA_ISOLATED_X11").as_deref(), Ok("1"));
+    assert_eq!(
+        std::env::var("NEARDESK_ISOLATED_X11")
+            .or_else(|_| std::env::var("RA_ISOLATED_X11"))
+            .as_deref(),
+        Ok("1")
+    );
     let mut c = Desktop::open().unwrap();
     for text in ["初始", "new 🙂"] {
         assert!(c.write(text));

@@ -1,5 +1,5 @@
 //! Sampling continues at the negotiated clock even when video goes silent.
-use remote_assist_transport::ConnectionStats;
+use neardesk_transport::ConnectionStats;
 use std::time::{Duration, Instant};
 
 #[derive(Default)]
@@ -77,8 +77,8 @@ impl Abr {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use remote_assist_capture::{ScreenCapturer, SyntheticCapturer};
-    use remote_assist_codec::{EncoderConfig, OpenH264Encoder, VideoEncoder};
+    use neardesk_capture::{ScreenCapturer, SyntheticCapturer};
+    use neardesk_codec::{EncoderConfig, OpenH264Encoder, VideoEncoder};
     #[test]
     fn static_payload_and_instant_wakeup() {
         let mut cap = SyntheticCapturer::new(1280, 720).with_static_mode(true);
@@ -112,7 +112,7 @@ mod tests {
             bytes: 0,
             sent: 0,
             lost: 0,
-            path_kind: remote_assist_transport::ConnectionPathKind::Direct,
+            path_kind: neardesk_transport::ConnectionPathKind::Direct,
             rtt_ms: Some(20.),
         };
         let mut changes = vec![];
@@ -161,7 +161,7 @@ impl FrameOrder {
 
 #[test]
 fn delayed_fin_ack_at_sixty_hz() {
-    use remote_assist_transport::{
+    use neardesk_transport::{
         ConnectionPathKind,
         video::{AckWindow, admission},
     };

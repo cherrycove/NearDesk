@@ -2,7 +2,7 @@
 //! PipeWire fd. Neither a global PipeWire node nor XWayland input is used.
 #![cfg(feature = "wayland-pipewire")]
 use crate::{CaptureError, CapturedFrame, DisplayInfo, ScreenCapturer, quick_frame_hash};
-use remote_assist_protocol::{InputEvent, MouseButton, PixelFormat};
+use neardesk_protocol::{InputEvent, MouseButton, PixelFormat};
 use std::{
     io::{Read, Write},
     process::{Child, Command, Stdio},
@@ -183,8 +183,8 @@ fn command(ev: InputEvent) -> Option<String> {
         _ => return None,
     })
 }
-fn evdev(code: remote_assist_protocol::PhysicalKey) -> i32 {
-    use remote_assist_protocol::PhysicalKey::*;
+fn evdev(code: neardesk_protocol::PhysicalKey) -> i32 {
+    use neardesk_protocol::PhysicalKey::*;
     match code {
         A => 30,
         B => 48,
@@ -286,7 +286,7 @@ mod tests {
         assert!(read_frame(&mut &packed[..20]).is_err());
         assert_eq!(
             command(InputEvent::Key {
-                code: remote_assist_protocol::PhysicalKey::MetaLeft,
+                code: neardesk_protocol::PhysicalKey::MetaLeft,
                 pressed: true
             })
             .as_deref(),

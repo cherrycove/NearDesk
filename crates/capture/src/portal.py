@@ -62,7 +62,7 @@ def main():
         return result[1]
 
 
-    session = dbus.ObjectPath(request(rd.CreateSession, session_handle_token=f"assist_{os.getpid()}_{time.monotonic_ns()}")["session_handle"])
+    session = dbus.ObjectPath(request(rd.CreateSession, session_handle_token=f"neardesk_{os.getpid()}_{time.monotonic_ns()}")["session_handle"])
     request(rd.SelectDevices, session, types=dbus.UInt32(3))
     request(sc.SelectSources, session, types=dbus.UInt32(1), multiple=False, cursor_mode=dbus.UInt32(2))
     selection = request(rd.Start, session, "")
