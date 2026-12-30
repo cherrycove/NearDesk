@@ -7,6 +7,7 @@ license.workspace = true
 
 [dependencies]
 iroh.workspace = true
+netdev = "0.48.1"
 neardesk-protocol.workspace = true
 thiserror.workspace = true
 tokio.workspace = true

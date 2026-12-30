@@ -3412,6 +3412,7 @@ dependencies = [
  "anyhow",
  "iroh",
  "neardesk-protocol",
+ "netdev",
  "thiserror 2.0.27",
  "tokio",
  "tracing",

@@ -9,14 +9,14 @@
 //!   n0 default relays, or pure direct mode (`RelayMode::Disabled`).
 
 use std::collections::BTreeSet;
-use std::net::SocketAddr;
 use std::time::Duration;
 
 use iroh::endpoint::presets;
-use iroh::{Endpoint, EndpointAddr, EndpointId, RelayMode, RelayUrl, TransportAddr};
+use iroh::{Endpoint, EndpointAddr, EndpointId, RelayMode, RelayUrl, TransportAddr, Watcher};
 use neardesk_protocol::{ConnectionTicket, NEARDESK_ALPN};
 
 pub mod control;
+mod ticket;
 pub mod video;
 
 pub use control::{ControlReceiver, ControlSender};
@@ -186,23 +186,25 @@ impl TransportEndpoint {
     }
 
     /// Builds a self-contained [`ConnectionTicket`] embedding this endpoint's public key,
-    /// discovered relay URLs, and direct socket addresses.
+    /// selected relay and direct address hints. This does not restrict iroh discovery.
     #[must_use]
     pub fn create_ticket(&self, session_token: [u8; 16]) -> ConnectionTicket {
         let addr = self.endpoint.addr();
-        let mut relay_urls: Vec<String> = addr.relay_urls().map(ToString::to_string).collect();
-        for r in &self.configured_relays {
-            if !relay_urls.contains(r) {
-                relay_urls.push(r.clone());
-            }
-        }
-        let mut direct_addrs: Vec<SocketAddr> = addr.ip_addrs().copied().collect();
-        // Ensure bound local sockets are present even in relay-disabled loopback tests.
-        for sock in self.endpoint.bound_sockets() {
-            if !sock.ip().is_unspecified() && !direct_addrs.contains(&sock) {
-                direct_addrs.push(sock);
-            }
-        }
+        // A home relay can be selected before it is connected and advertised.
+        let home = self.endpoint.home_relay_status().get();
+        let relay_urls = ticket::relays(
+            &self.config.relay,
+            &self.configured_relays,
+            addr.relay_urls()
+                .chain(home.iter().map(|status| status.url()))
+                .map(ToString::to_string),
+        );
+        let direct_addrs = ticket::direct(
+            &self.config.relay,
+            addr.ip_addrs().copied(),
+            &self.endpoint.bound_sockets(),
+            netdev::get_interfaces,
+        );
         ConnectionTicket::new(
             *self.endpoint.id().as_bytes(),
             relay_urls,
