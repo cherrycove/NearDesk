@@ -128,9 +128,16 @@ pub struct RemoteInput {
 }
 
 impl RemoteInput {
-    pub fn forward(&mut self, i: &egui::InputState, rect: egui::Rect, session: &ActiveSession) {
+    pub fn forward(
+        &mut self,
+        i: &egui::InputState,
+        rect: egui::Rect,
+        session: &ActiveSession,
+        overlay: Option<egui::Rect>,
+    ) {
         use egui::Event;
         let send = |event| session.send_input(event);
+        let in_video = |pos| rect.contains(pos) && !overlay.is_some_and(|r| r.contains(pos));
         if !i.focused {
             if !self.focused {
                 return;
@@ -173,7 +180,7 @@ impl RemoteInput {
         };
         for event in &i.events {
             match *event {
-                Event::PointerMoved(pos) if rect.contains(pos) || !self.buttons.is_empty() => {
+                Event::PointerMoved(pos) if in_video(pos) || !self.buttons.is_empty() => {
                     move_to(pos)
                 }
                 Event::PointerButton {
@@ -183,7 +190,7 @@ impl RemoteInput {
                     ..
                 } => {
                     let button = map_egui_pointer_button(button);
-                    if (pressed && rect.contains(pos) && self.buttons.insert(button))
+                    if (pressed && in_video(pos) && self.buttons.insert(button))
                         || (!pressed && self.buttons.remove(&button))
                     {
                         move_to(pos);
@@ -191,7 +198,7 @@ impl RemoteInput {
                     }
                 }
                 Event::MouseWheel { unit, delta, .. }
-                    if i.pointer.hover_pos().is_some_and(|p| rect.contains(p)) =>
+                    if i.pointer.hover_pos().is_some_and(&in_video) =>
                 {
                     self.wheel += delta
                         * match unit {

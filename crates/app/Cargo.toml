@@ -10,6 +10,10 @@ name = "neardesk"
 path = "src/main.rs"
 
 [dependencies]
+serde.workspace = true
+serde_json = "1"
+time = "0.3"
+ttf-parser = "0.25"
 arboard = { version = "3.7", default-features = false }
 iroh.workspace = true
 anyhow.workspace = true
