@@ -4,6 +4,7 @@ mod desktop;
 mod flow;
 mod fonts;
 mod history;
+mod identity;
 mod input_map;
 mod latest_frame;
 mod render;
@@ -134,6 +135,8 @@ fn main() -> anyhow::Result<()> {
             fonts::install(&cc.egui_ctx);
             cc.egui_ctx.set_theme(egui::Theme::Light);
             let mut app = Desktop {
+                identity: identity::Identity::desktop().ok(),
+                refreshing: false,
                 ui: Default::default(),
                 handle,
                 opts,
@@ -156,6 +159,8 @@ fn main() -> anyhow::Result<()> {
 }
 
 struct Desktop {
+    identity: Option<Arc<identity::Identity>>,
+    refreshing: bool,
     ui: desktop::State,
     handle: tokio::runtime::Handle,
     opts: Options,
@@ -209,6 +214,16 @@ impl Desktop {
             Mode::Host => session::start_host_session(
                 &self.handle,
                 HostOptions {
+                    identity: {
+                        if self.identity.is_none() {
+                            self.identity = identity::Identity::desktop().ok();
+                        }
+                        let Some(identity) = self.identity.clone() else {
+                            self.ui.notify("无法加载身份，请关闭其他实例并检查配置权限");
+                            return;
+                        };
+                        identity
+                    },
                     clipboard: self.ui.clipboard,
                     relay,
                     force_synthetic: o.synthetic,

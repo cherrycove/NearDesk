@@ -14,7 +14,10 @@ pub struct History {
     pub entries: Vec<Entry>,
     path: Option<PathBuf>,
 }
-fn config() -> Option<PathBuf> {
+pub(crate) fn config() -> Option<PathBuf> {
+    if cfg!(test) {
+        return None;
+    }
     let home = || env::var_os("HOME").map(PathBuf::from);
     let root = if cfg!(windows) {
         env::var_os("APPDATA").map(PathBuf::from)

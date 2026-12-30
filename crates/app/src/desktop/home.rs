@@ -49,12 +49,36 @@ impl Desktop {
             if sharing && !t.local_id.is_empty() {
                 &t.local_id
             } else {
-                "----  ----  ----"
+                self.identity
+                    .as_ref()
+                    .map_or("身份不可用", |id| id.fingerprint.as_str())
             },
             17.,
             p.text,
         );
         label(ui, split + 20., ch + 26., "仅发给信任的人", 12., p.sub);
+        if (!sharing || t.ticket.is_some())
+            && tool(
+                ui,
+                rect(
+                    ui,
+                    if sharing { 131. } else { split - 43. },
+                    if sharing { ch + 11. } else { 63. },
+                    30.,
+                    30.,
+                ),
+                if live {
+                    "断开并刷新连接码"
+                } else {
+                    "刷新连接码，作废旧码"
+                },
+                Icon::Refresh,
+                p.accent,
+            )
+        {
+            self.refresh_code(ui);
+            return;
+        }
         if sharing && let Some(ticket) = &t.ticket {
             let copied = self
                 .ui
@@ -114,7 +138,7 @@ impl Desktop {
                         .frame(Frame::NONE.fill(p.bg).inner_margin(22).corner_radius(14.))
                         .show(ui.ctx(), |ui| {
                             ui.set_width(430.);
-                            ui.heading("本次私有连接码");
+                            ui.heading("私有连接码");
                             ui.add_space(10.);
                             ScrollArea::vertical().max_height(260.).show(ui, |ui| {
                                 ui.add(Label::new(RichText::new(ticket).monospace()).wrap());
@@ -129,7 +153,7 @@ impl Desktop {
                         });
                 }
             } else {
-                label(ui, 20., ch + 26., "断开后本次连接码失效", 12., p.sub);
+                label(ui, 20., ch + 26., "刷新将断开连接", 12., p.sub);
             }
         } else {
             label(
@@ -139,10 +163,20 @@ impl Desktop {
                 if sharing {
                     "正在初始化网络…"
                 } else {
-                    "打开上方开关即可生成本次私有连接码"
+                    "打开上方开关即可开始监听"
                 },
                 if w < 550. { 14. } else { 15. },
                 p.text,
+            );
+        }
+        if !sharing {
+            label(
+                ui,
+                20.,
+                ch + 26.,
+                "（连接码将保持不变，可随时点击刷新作废旧码）",
+                12.,
+                p.sub,
             );
         }
         if check(

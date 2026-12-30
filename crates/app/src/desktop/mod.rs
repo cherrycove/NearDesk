@@ -74,7 +74,7 @@ impl State {
         self.diagnostics = false;
         self.displays = false;
     }
-    fn notify(&mut self, text: &'static str) {
+    pub(super) fn notify(&mut self, text: &'static str) {
         self.message = Some((text, Instant::now()))
     }
     fn theme(&mut self, ui: &Ui) {
@@ -181,8 +181,16 @@ impl eframe::App for Desktop {
         if t.pending.is_some() {
             self.ui.reveal = false;
         }
+        if self.refreshing && t.ticket.is_some() {
+            self.refreshing = false;
+            self.ui.notify("已刷新连接码，旧连接码已失效");
+        }
         if let Status::Error(e) = &t.state {
-            self.ui.notify(if e.starts_with("invalid ticket") {
+            self.ui.notify(if self.refreshing {
+                "旧码已撤销，新监听启动失败，请重新开启共享"
+            } else if e.starts_with("identity") {
+                "无法保存本机身份，已停止共享"
+            } else if e.starts_with("invalid ticket") {
                 "连接码无效，请重新粘贴"
             } else if e.starts_with("bind") {
                 "网络初始化失败，请检查中继地址和网络"
@@ -233,8 +241,9 @@ impl eframe::App for Desktop {
                 });
             if let Some((id, node)) = &t.pending
                 && let Some(active) = &self.session
+                && consent(ui.ctx(), &p, active, &t, *id, node)
             {
-                consent(ui.ctx(), &p, active, &t, *id, node);
+                self.refresh_code(ui);
             }
             if !self.ui.host && self.session.is_some() {
                 Modal::new("connecting".into())
@@ -306,7 +315,31 @@ impl eframe::App for Desktop {
     }
 }
 impl Desktop {
+    fn refresh_code(&mut self, ui: &Ui) {
+        let listening = self.ui.host && self.session.is_some();
+        if listening {
+            self.stop(ui);
+        }
+        self.ui.copied = None;
+        if self.identity.is_none() {
+            self.identity = crate::identity::Identity::desktop().ok();
+        }
+        if self
+            .identity
+            .as_ref()
+            .is_none_or(|id| id.refresh().is_err())
+        {
+            self.ui
+                .notify("刷新失败，旧码未撤销，请检查配置权限或其他实例");
+        } else if listening {
+            self.refreshing = true;
+            self.start(Mode::Host, ui.ctx());
+        } else {
+            self.ui.notify("已刷新连接码，旧连接码已失效");
+        }
+    }
     fn stop(&mut self, ui: &Ui) {
+        self.refreshing = false;
         self.session = None;
         self.video = None;
         self.input = Default::default();
@@ -368,7 +401,10 @@ fn mask(ticket: &str) -> String {
     if ticket.len() < 20 || !ticket.is_ascii() {
         return "ra3:…".into();
     }
-    format!("{}…{}", &ticket[..10], &ticket[ticket.len() - 6..])
+    // The suffix of a real ticket contains the token. Show a short digest
+    // instead, so rotation is visible without revealing token bytes.
+    let tag = blake3::hash(ticket.as_bytes()).to_hex();
+    format!("ra3:•••••• · {}", &tag[..6])
 }
 fn mono(ui: &Ui, x: f32, y: f32, text: &str, size: f32, c: Color32) {
     ui.painter().text(
@@ -386,7 +422,8 @@ fn consent(
     t: &SessionTelemetry,
     id: u64,
     node: &str,
-) {
+) -> bool {
+    let mut refresh = false;
     let left = t.deadline.map_or(0., |d| {
         d.saturating_duration_since(Instant::now()).as_secs_f32()
     });
@@ -407,6 +444,13 @@ fn consent(
                 Icon::Shield,
                 rect(ui, 0., 1., 28., 28.).center(),
                 28.,
+                p.accent,
+            );
+            refresh = tool(
+                ui,
+                rect(ui, 376., 0., 32., 32.),
+                "拒绝并刷新连接码",
+                Icon::Refresh,
                 p.accent,
             );
             title(ui, 39., 15., "收到远程协助请求", 20., p.text);
@@ -452,6 +496,7 @@ fn consent(
                 active.answer(id, None)
             }
         });
+    refresh
 }
 
 #[test]
@@ -464,6 +509,8 @@ fn session_ui_resets_secrets_and_diagnostics() {
     };
     state.begin(Mode::Client);
     assert!(!state.reveal && !state.diagnostics && state.copied.is_none());
-    assert_eq!(mask("ra3:012345secretabcdef"), "ra3:012345…abcdef");
+    let preview = mask("ra3:012345secretabcdef");
+    assert!(!preview.contains("abcdef"));
+    assert_ne!(preview, mask("ra3:012345secretghijkl"));
     assert!(!mask("短码").contains('短'));
 }

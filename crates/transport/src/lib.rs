@@ -124,19 +124,65 @@ pub struct TransportEndpoint {
 impl TransportEndpoint {
     /// Binds a new iroh QUIC endpoint with the requested relay configuration.
     pub async fn bind(config: TransportConfig) -> Result<Self, TransportError> {
+        Self::bind_inner(config, None).await
+    }
+
+    /// Only the controlled desktop reuses an identity. Dialers and benchmarks
+    /// keep the ephemeral defaults.
+    pub async fn bind_host(
+        config: TransportConfig,
+        key: iroh::SecretKey,
+        preferred: Option<u16>,
+    ) -> Result<Self, TransportError> {
+        if matches!(config.relay, RelaySelection::RelayOnly(_)) {
+            return Self::bind_inner(config, Some((key, 0))).await;
+        }
+        if let Some(port) = preferred {
+            // A just-closed endpoint can still have socket tasks winding down.
+            for delay in [0, 40, 120] {
+                if delay > 0 {
+                    tokio::time::sleep(Duration::from_millis(delay)).await;
+                }
+                match Self::bind_inner(config.clone(), Some((key.clone(), port))).await {
+                    Ok(ep) => return Ok(ep),
+                    Err(TransportError::Bind(_)) => continue,
+                    Err(e) => return Err(e),
+                }
+            }
+        }
+        // Select one OS-assigned port for both families, so the first IPv6
+        // hint uses the same port as all subsequent binds.
+        for _ in 0..3 {
+            let port = std::net::UdpSocket::bind(("0.0.0.0", 0))
+                .and_then(|s| s.local_addr())
+                .map_err(|e| TransportError::Bind(e.to_string()))?
+                .port();
+            match Self::bind_inner(config.clone(), Some((key.clone(), port))).await {
+                Err(TransportError::Bind(_)) => continue,
+                result => return result,
+            }
+        }
+        Self::bind_inner(config, Some((key, 0))).await
+    }
+
+    pub fn local_port(&self) -> Option<u16> {
+        self.endpoint
+            .bound_sockets()
+            .into_iter()
+            .find(|a| a.is_ipv4())
+            .map(|a| a.port())
+    }
+
+    async fn bind_inner(
+        config: TransportConfig,
+        host: Option<(iroh::SecretKey, u16)>,
+    ) -> Result<Self, TransportError> {
         let mut configured_relays = Vec::new();
-        let endpoint = match &config.relay {
-            RelaySelection::DefaultPublic => Endpoint::builder(presets::N0)
-                .alpns(vec![NEARDESK_ALPN.to_vec()])
-                .bind()
-                .await
-                .map_err(|e| TransportError::Bind(e.to_string()))?,
-            RelaySelection::Disabled => Endpoint::builder(presets::Minimal)
-                .relay_mode(RelayMode::Disabled)
-                .alpns(vec![NEARDESK_ALPN.to_vec()])
-                .bind()
-                .await
-                .map_err(|e| TransportError::Bind(e.to_string()))?,
+        let mut builder = match &config.relay {
+            RelaySelection::DefaultPublic => Endpoint::builder(presets::N0),
+            RelaySelection::Disabled => {
+                Endpoint::builder(presets::Minimal).relay_mode(RelayMode::Disabled)
+            }
             RelaySelection::Custom(urls) | RelaySelection::RelayOnly(urls) => {
                 let mut parsed = Vec::with_capacity(urls.len());
                 for raw in urls {
@@ -158,20 +204,47 @@ impl TransportEndpoint {
                 if matches!(config.relay, RelaySelection::RelayOnly(_)) {
                     builder = builder.clear_ip_transports();
                 }
-                builder
-                    .relay_mode(RelayMode::custom(parsed))
-                    .alpns(vec![NEARDESK_ALPN.to_vec()])
-                    .bind()
-                    .await
-                    .map_err(|e| TransportError::Bind(e.to_string()))?
+                builder.relay_mode(RelayMode::custom(parsed))
             }
         };
+        let persistent = host.is_some();
+        if let Some((key, port)) = host {
+            builder = builder.secret_key(key);
+            if !matches!(config.relay, RelaySelection::RelayOnly(_)) {
+                builder = builder
+                    .clear_ip_transports()
+                    .bind_addr((std::net::Ipv4Addr::UNSPECIFIED, port))
+                    .map_err(|e| TransportError::Bind(e.to_string()))?
+                    .bind_addr_with_opts(
+                        (std::net::Ipv6Addr::UNSPECIFIED, port),
+                        iroh::endpoint::BindOpts::default().set_is_required(false),
+                    )
+                    .map_err(|e| TransportError::Bind(e.to_string()))?;
+            }
+        }
+        let endpoint = builder
+            .alpns(vec![NEARDESK_ALPN.to_vec()])
+            .bind()
+            .await
+            .map_err(|e| TransportError::Bind(e.to_string()))?;
 
         // Wait briefly for relay/address discovery when relay is enabled (non-fatal if offline).
         if !matches!(config.relay, RelaySelection::Disabled) {
             let _ = tokio::time::timeout(Duration::from_millis(1200), endpoint.online()).await;
         }
 
+        if persistent && !matches!(config.relay, RelaySelection::RelayOnly(_)) {
+            // Local interfaces may arrive after bind or relay selection.
+            let mut previous = endpoint.addr();
+            for _ in 0..12 {
+                tokio::time::sleep(Duration::from_millis(50)).await;
+                let current = endpoint.addr();
+                if current == previous && current.ip_addrs().next().is_some() {
+                    break;
+                }
+                previous = current;
+            }
+        }
         Ok(Self {
             endpoint,
             config,

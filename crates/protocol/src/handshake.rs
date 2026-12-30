@@ -74,12 +74,18 @@ impl Capabilities {
 }
 
 /// Initial handshake sent by the controller (client) on the control bidirectional stream.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct HandshakeRequest {
     pub protocol_version: u16,
     pub session_token: [u8; 16],
     pub client_name: String,
     pub capabilities: Capabilities,
+}
+
+impl std::fmt::Debug for HandshakeRequest {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("HandshakeRequest(redacted)")
+    }
 }
 
 /// Negotiated session parameters agreed upon by host and client.

@@ -3,6 +3,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
 use crate::flow::{Abr, Activity};
+use crate::identity::Identity;
 use neardesk_capture::create_capturer;
 use neardesk_codec::{EncoderConfig, hw::Registry};
 use neardesk_input::{DisplayGeometry, EnigoInjector, SafeInputInjector};
@@ -12,7 +13,6 @@ use neardesk_protocol::{
 };
 use neardesk_transport::{ConnectionPathKind, RelaySelection, TransportConfig, TransportEndpoint};
 use parking_lot::Mutex;
-use rand::RngCore;
 use tokio::sync::{mpsc, watch};
 
 use crate::latest_frame::LatestFrameSlot;
@@ -40,10 +40,14 @@ impl std::fmt::Display for ConnectionState {
 }
 
 /// Thread-safe snapshot of live session telemetry for the GUI HUD.
-#[derive(Debug, Clone)]
+#[derive(Clone)]
 pub struct SessionTelemetry {
     pub state: ConnectionState,
     pub deadline: Option<Instant>,
+    #[cfg(test)]
+    rejected_token: bool,
+    #[cfg(test)]
+    test_input: Arc<Mutex<Option<SafeInputInjector<neardesk_input::MockInjector>>>>,
     pub received_video: u64,
     pub pending: Option<(u64, String)>,
     pub control: bool,
@@ -81,6 +85,10 @@ impl Default for SessionTelemetry {
         Self {
             state: ConnectionState::Idle,
             deadline: None,
+            #[cfg(test)]
+            rejected_token: false,
+            #[cfg(test)]
+            test_input: Default::default(),
             received_video: 0,
             pending: None,
             control: false,
@@ -116,8 +124,9 @@ impl Default for SessionTelemetry {
 }
 
 /// Configuration for launching a Host (screen-sharing) session.
-#[derive(Debug, Clone)]
+#[derive(Clone)]
 pub struct HostOptions {
+    pub identity: Arc<Identity>,
     pub clipboard: bool,
     pub relay: RelaySelection,
     pub force_synthetic: bool,
@@ -129,7 +138,7 @@ pub struct HostOptions {
 }
 
 /// Configuration for launching a Client (controller) session.
-#[derive(Debug, Clone)]
+#[derive(Clone)]
 pub struct ClientOptions {
     pub clipboard: bool,
     pub mapping: Option<bool>,
@@ -255,6 +264,10 @@ impl ActiveSession {
     pub fn disconnect(&self) {
         let mut t = self.telemetry.lock();
         t.stopped = true;
+        t.pending = None;
+        t.decision = None;
+        t.control = false;
+        t.ticket = None;
         t.changed.notify_one();
         drop(t);
         let _ = self.shutdown_tx.send(true);
@@ -287,8 +300,11 @@ pub fn start_host_session(
     let tel_clone = Arc::clone(&telemetry);
 
     rt.spawn(async move {
-        let mut session_token = [0u8; 16];
-        rand::rng().fill_bytes(&mut session_token);
+        let _listener = opts.identity.listener.lock().await;
+        if *shutdown_rx.borrow() {
+            return;
+        }
+        let (key, port, session_token) = opts.identity.credentials();
 
         let transport_cfg = TransportConfig {
             relay: opts.relay.clone(),
@@ -296,7 +312,7 @@ pub fn start_host_session(
             video_frame_timeout: Duration::from_millis(500),
         };
 
-        let endpoint = match TransportEndpoint::bind(transport_cfg).await {
+        let endpoint = match TransportEndpoint::bind_host(transport_cfg, key, port).await {
             Ok(ep) => ep,
             Err(e) => {
                 tel_clone.lock().state = ConnectionState::Error(format!("bind failed: {e}"));
@@ -305,25 +321,35 @@ pub fn start_host_session(
             }
         };
 
+        if *shutdown_rx.borrow() {
+            endpoint.close().await;
+            return;
+        }
+        if let Some(port) = endpoint.local_port()
+            && opts.identity.update_port(port).is_err()
+        {
+            tel_clone.lock().state = ConnectionState::Error("identity write".into());
+            on_repaint();
+            endpoint.close().await;
+            return;
+        }
         let ticket_str = match endpoint.create_ticket(session_token).encode_string() {
             Ok(s) => s,
             Err(e) => {
                 tel_clone.lock().state = ConnectionState::Error(format!("ticket encode: {e}"));
                 on_repaint();
+                endpoint.close().await;
                 return;
             }
         };
 
         {
             let mut t = tel_clone.lock();
-            t.local_id = iroh::EndpointId::from_bytes(&endpoint.endpoint_id_bytes())
-                .expect("local identity")
-                .to_string()
-                .chars()
-                .take(12)
-                .collect();
-            t.ticket = Some(ticket_str);
-            t.state = ConnectionState::HostingWaiting;
+            if !t.stopped {
+                t.local_id = opts.identity.fingerprint.clone();
+                t.ticket = Some(ticket_str);
+                t.state = ConnectionState::HostingWaiting;
+            }
         }
         on_repaint();
 
@@ -415,6 +441,14 @@ async fn await_consent(telemetry: &Mutex<SessionTelemetry>, limit: Duration) -> 
     .flatten()
 }
 
+fn release_input<I: neardesk_input::InputInjector>(injector: Option<&mut SafeInputInjector<I>>) {
+    if let Some(inj) = injector
+        && inj.release_all_modifiers().is_err()
+    {
+        tracing::warn!("无法释放全部修饰键");
+    }
+}
+
 async fn run_host_peer_loop(
     session: &mut neardesk_transport::TransportSession,
     expected_token: [u8; 16],
@@ -436,6 +470,10 @@ async fn run_host_peer_loop(
         anyhow::bail!("expected HandshakeReq as first control message");
     };
 
+    #[cfg(test)]
+    if req.session_token != expected_token {
+        telemetry.lock().rejected_token = true;
+    }
     anyhow::ensure!(
         req.session_token == expected_token && req.protocol_version == PROTOCOL_VERSION,
         "invalid ticket or protocol version"
@@ -443,6 +481,7 @@ async fn run_host_peer_loop(
     let conn = session.connection();
     let changed = {
         let mut t = telemetry.lock();
+        anyhow::ensure!(!t.stopped, "stopped");
         t.state = ConnectionState::Connecting;
         t.deadline = Some(Instant::now() + Duration::from_secs(30));
         t.pending = Some((
@@ -533,6 +572,7 @@ async fn run_host_peer_loop(
 
     {
         let mut t = telemetry.lock();
+        anyhow::ensure!(!t.stopped, "stopped");
         t.state = ConnectionState::Connected;
         t.width = negotiated.width;
         t.height = negotiated.height;
@@ -589,6 +629,8 @@ async fn run_host_peer_loop(
     let permissions = telemetry.clone();
     let refresh = on_repaint.clone();
     let mut stop_input = shutdown_rx.clone();
+    #[cfg(test)]
+    let test_input = permissions.lock().test_input.clone();
     ctrl_task.spawn(async move {
         let mut portal_keys = neardesk_input::ModifierTracker::new(swap_cmd_ctrl);
         let mut reader = tokio::task::JoinSet::new();
@@ -698,6 +740,10 @@ async fn run_host_peer_loop(
                         }
                         continue;
                     }
+                    #[cfg(test)]
+                    if let Some(mock)=test_input.lock().as_mut(){
+                        let _=permissions.lock().inject(epoch,mock,&ev);
+                    }
                     if let Some(inj) = injector.as_mut() {
                         inj.set_geometry(geom);
                         if let Err(e) = permissions.lock().inject(epoch, inj, &ev) {
@@ -715,8 +761,8 @@ async fn run_host_peer_loop(
                         break;
                     }
                 }
-                ControlMessage::Disconnect { reason } => {
-                    tracing::info!("peer requested disconnect: {reason}");
+                ControlMessage::Disconnect { .. } => {
+                    tracing::info!("peer requested disconnect");
                     break;
                 }
                 _ => {}
@@ -724,9 +770,12 @@ async fn run_host_peer_loop(
         }
         // Always release modifiers when control channel ends!
         if let Some(p) = portal {
-            let _ = p.try_send(InputEvent::ReleaseAllModifiers);
+            let _ = tokio::task::spawn_blocking(move || p.send(InputEvent::ReleaseAllModifiers)).await;
         }
         permissions.lock().control = false;
+        release_input(injector.as_mut());
+        #[cfg(test)]
+        release_input(test_input.lock().as_mut());
         drop(injector);
         disc_clone.store(true, Ordering::Release);
     });
@@ -914,7 +963,8 @@ async fn run_host_peer_loop(
         _=tokio::time::sleep_until(next)=>{}
         }
     }
-    ctrl_task.shutdown().await;
+    // Let the input worker finish releasing native and portal modifiers before rebinding.
+    let _ = ctrl_task.join_next().await;
     Ok(())
 }
 
@@ -1430,6 +1480,159 @@ fn fit_frame(
 mod tests {
     use super::*;
 
+    fn listen(identity: Arc<Identity>) -> ActiveSession {
+        start_host_session(
+            &tokio::runtime::Handle::current(),
+            HostOptions {
+                identity,
+                clipboard: false,
+                relay: RelaySelection::Disabled,
+                force_synthetic: true,
+                static_pattern: true,
+                synthetic_width: 320,
+                synthetic_height: 180,
+                target_fps: 15,
+                bitrate_kbps: 2000,
+            },
+            Arc::new(|| {}),
+        )
+    }
+
+    fn dial(ticket: String) -> ActiveSession {
+        start_client_session(
+            &tokio::runtime::Handle::current(),
+            ClientOptions {
+                ticket,
+                clipboard: false,
+                mapping: None,
+                relay: RelaySelection::Disabled,
+            },
+            Default::default(),
+            Arc::new(|| {}),
+        )
+    }
+
+    #[track_caller]
+    fn until(ready: impl Fn() -> bool) -> impl std::future::Future<Output = ()> {
+        let location = std::panic::Location::caller();
+        async move {
+            tokio::time::timeout(Duration::from_secs(12), async {
+                while !ready() {
+                    tokio::time::sleep(Duration::from_millis(10)).await;
+                }
+            })
+            .await
+            .unwrap_or_else(|_| panic!("session timeout at {location}"))
+        }
+    }
+
+    async fn code(host: &ActiveSession) -> String {
+        until(|| host.snapshot().ticket.is_some()).await;
+        host.snapshot().ticket.unwrap()
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 3)]
+    async fn stable_toggle_restart_and_port_fallback() -> anyhow::Result<()> {
+        let dir = tempfile::tempdir()?;
+        let open = || Identity::open(Some(dir.path().join("host_identity.json")));
+        let identity = open()?;
+        let host = listen(identity.clone());
+        let first = code(&host).await;
+        drop(host);
+        for _ in 0..3 {
+            let host = listen(identity.clone());
+            assert!(code(&host).await == first);
+        }
+        let port = identity.credentials().1.unwrap();
+        drop(identity.listener.lock().await);
+        drop(identity);
+        let identity = open()?;
+        let host = listen(identity.clone());
+        assert!(code(&host).await == first);
+        drop(host);
+        drop(identity.listener.lock().await);
+        let _occupied = std::net::UdpSocket::bind(("0.0.0.0", port))?;
+        let host = listen(identity.clone());
+        let changed = code(&host).await;
+        let new_port = identity.credentials().1.unwrap();
+        assert_ne!(new_port, port);
+        assert!(
+            ConnectionTicket::decode_string(&changed)?
+                .direct_addrs
+                .iter()
+                .any(|a| a.port() == new_port)
+        );
+        drop(host);
+        drop(identity.listener.lock().await);
+        drop(identity);
+        assert_eq!(open()?.credentials().1, Some(new_port));
+        Ok(())
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 3)]
+    async fn refresh_revokes_pending_and_connected_and_rejects_old_handshake() -> anyhow::Result<()>
+    {
+        let identity = Identity::desktop()?;
+        let old = listen(identity.clone());
+        let first = code(&old).await;
+        let waiting = dial(first.clone());
+        until(|| old.snapshot().pending.is_some()).await;
+        let pending = old.snapshot().pending.unwrap().0;
+        old.disconnect();
+        identity.refresh()?;
+        old.answer(pending, Some(true));
+        assert!(old.snapshot().pending.is_none() && old.snapshot().decision.is_none());
+        drop(waiting);
+        let host = listen(identity.clone());
+        let second = code(&host).await;
+        let mut a = ConnectionTicket::decode_string(&first)?;
+        let b = ConnectionTicket::decode_string(&second)?;
+        assert!(a.session_token != b.session_token);
+        a.session_token = b.session_token;
+        assert!(a == b);
+        // Observe token comparison on the live replacement listener, not just a client timeout.
+        let denied = dial(first);
+        until(|| host.snapshot().rejected_token).await;
+        assert!(host.snapshot().pending.is_none());
+        drop(denied);
+        let client = dial(second);
+        until(|| host.snapshot().pending.is_some()).await;
+        host.answer(host.snapshot().pending.unwrap().0, Some(true));
+        until(|| {
+            client.snapshot().state == ConnectionState::Connected && client.snapshot().control
+        })
+        .await;
+        use neardesk_input::{MockInjector, RecordedAction};
+        use neardesk_protocol::PhysicalKey::ControlLeft;
+        let mock = host.snapshot().test_input;
+        *mock.lock() = Some(SafeInputInjector::new(
+            MockInjector::default(),
+            DisplayGeometry::new(0, 0, 320, 180),
+            false,
+        ));
+        client.send_input(InputEvent::Key {
+            code: ControlLeft,
+            pressed: true,
+        });
+        until(|| !mock.lock().as_ref().unwrap().backend().actions().is_empty()).await;
+        let epoch = host.snapshot().host_epoch;
+        host.disconnect();
+        identity.refresh()?;
+        let next = listen(identity);
+        let _ = code(&next).await;
+        assert_eq!(
+            mock.lock().as_ref().unwrap().backend().actions(),
+            &[
+                RecordedAction::Key(ControlLeft, true),
+                RecordedAction::Key(ControlLeft, false)
+            ]
+        );
+        assert!(!host.snapshot().authorized(epoch));
+        assert!(!next.snapshot().control && next.snapshot().pending.is_none());
+        until(|| client.snapshot().state != ConnectionState::Connected).await;
+        Ok(())
+    }
+
     #[test]
     fn revoked_epoch_drops_keys_and_pointer_and_releases() {
         use neardesk_input::{MockInjector, RecordedAction};
@@ -1573,6 +1776,7 @@ mod tests {
         let host = start_host_session(
             &rt,
             HostOptions {
+                identity: Identity::desktop()?,
                 clipboard: true,
                 relay: RelaySelection::Disabled,
                 force_synthetic: true,
@@ -1671,6 +1875,7 @@ mod tests {
         let host = start_host_session(
             &rt,
             HostOptions {
+                identity: Identity::desktop()?,
                 clipboard: true,
                 relay: RelaySelection::Disabled,
                 force_synthetic: true,
