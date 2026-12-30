@@ -2,7 +2,7 @@
 
 自用跨平台远程协助工具（Rust 全栈），目标是在 **Windows / macOS / Linux（Ubuntu 26 Wayland & X11）** 上实现**文字锐利清晰 + 低延迟不攒帧**的远程桌面控制体验。
 
-> 架构设计与 M1–M3 里程碑详见 [DESIGN.md](./DESIGN.md)。M2 双机联调、系统后端依赖和性能数据见 [M2 验收记录](docs/M2-VALIDATION.md)。
+> 参阅[架构设计](./DESIGN.md)和[双机联调、系统依赖与性能测试](docs/M2-VALIDATION.md)。
 
 ## Workspace 结构
 
@@ -36,7 +36,7 @@ cargo run --release -p neardesk-app -- --headless-loopback-bench --frames 60 --w
 ```bash
 ./deploy/iroh-relay/start-local-relay.sh dev
 ```
-详见 [deploy/iroh-relay/README.md](./deploy/iroh-relay/README.md)。
+详见 [本机与自建中继配置](./deploy/iroh-relay/README.md)。
 
 ### 4. 启动桌面客户端
 - **GUI 模式（默认，内置「共享屏幕 / 远程协助」切换）**：
@@ -57,11 +57,11 @@ cargo run --release -p neardesk-app -- --headless-loopback-bench --frames 60 --w
 
 **每次接入需被控端确认，30 秒超时拒绝。** 只向可信对象共享，通过被控端 Disconnect 撤销。请勿将 Ticket 写入日志或截图，主控端优先在 GUI 粘贴，命令行参数可能出现在历史记录中。
 
-## M3 接入与打包
+## 连接授权与打包
 
 代打包请先看[三端 Release 打包说明](docs/PACKAGING.md)，其中包含 macOS 原生构建、临时签名、验证和回传步骤。
 
-参阅[安装、权限和三端联调指南](docs/USER-GUIDE.md)与[M3 验证记录](docs/M3-VALIDATION.md)。两端使用协议 3。核对主控 NodeId，再选择允许控制、仅查看或拒绝。顶部可一键断开或切换权限。控制模式默认双向同步新复制的 UTF-8 文本（每条最多 1 MiB），处理敏感信息前取消勾选。仅查看或任一端关闭时双方暂停。主控工具栏可切换 Cmd ↔ Ctrl，跨 macOS 默认开启，CLI 用 `--swap-cmd-ctrl false` 关闭。`--auto-accept` 仅可配合进程内合成回环基准，桌面连接始终需要确认。
+参阅[安装、权限和三端联调指南](docs/USER-GUIDE.md)与[连接授权与剪贴板同步测试](docs/M3-VALIDATION.md)。请在两端使用相同版本的 NearDesk。核对主控 NodeId，再选择允许控制、仅查看或拒绝。顶部可一键断开或切换权限。控制模式默认双向同步新复制的 UTF-8 文本（每条最多 1 MiB），处理敏感信息前取消勾选。仅查看或任一端关闭时双方暂停。主控工具栏可切换 Cmd ↔ Ctrl，跨 macOS 默认开启，CLI 用 `--swap-cmd-ctrl false` 关闭。`--auto-accept` 仅可配合进程内合成回环基准，桌面连接始终需要确认。
 
 各平台在源码根目录执行对应脚本，产物在 `target/dist`，默认使用本机构建的 release 版本。
 
@@ -71,7 +71,7 @@ cargo run --release -p neardesk-app -- --headless-loopback-bench --frames 60 --w
 
 ## 画质和性能
 
-- 两端使用相同版本。控制协议及 ALPN 已升级，M1 和旧 M2 构建无法与当前版本互通。顶部状态栏可切换显示器，查看接收帧率、渲染提交帧率、码率、丢帧及覆盖数。
+- 顶部状态栏可切换显示器，查看接收帧率、渲染提交帧率、码率、丢帧及覆盖数。
 - OpenH264 默认启用四线程流畅模式。可用 `NEARDESK_OPENH264=screen` 切换编码策略，用 `NEARDESK_THREADS=2` 调节线程数。无变化时停止发送视频，输入或变化会恢复发送。
-- 硬件编解码与 Wayland 分别由 `hwcodec` 和 `wayland-pipewire` 启用。参阅 [M2 配置与验证](docs/M2-VALIDATION.md) 了解运行时依赖、硬件探测和持久 FFmpeg 的冷启动与稳态性能。
-- [M1 验收记录](docs/M1-VALIDATION.md) 和 [M1 联调步骤](docs/M1-SETUP.md) 保留作历史参考。
+- 硬件编解码与 Wayland 分别由 `hwcodec` 和 `wayland-pipewire` 启用。参阅 [硬件编解码与 Wayland 配置](docs/M2-VALIDATION.md) 了解运行时依赖、硬件探测和持久 FFmpeg 的冷启动与稳态性能。
+- 如需排查连接问题，可参考[本机回环测试](docs/M1-VALIDATION.md)和[跨平台双机联调步骤](docs/M1-SETUP.md)。
