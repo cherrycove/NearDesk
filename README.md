@@ -4,14 +4,6 @@
 
 > 架构设计与 M1–M3 里程碑详见 [DESIGN.md](./DESIGN.md)。M2 双机联调、系统后端依赖和性能数据见 [M2 验收记录](docs/M2-VALIDATION.md)。
 
-## 从旧版 M3 升级
-
-[NearDesk 仓库](https://github.com/lrwh/NearDesk)的主分支是 `main`。已有 HTTPS 工作副本可执行 `git remote set-url origin https://github.com/lrwh/NearDesk.git`，SSH 用户使用 `git@github.com:lrwh/NearDesk.git`。
-
-- 产品名为 NearDesk，命令行用 `neardesk`，Rust 包用 `neardesk-*`。请更新启动脚本和快捷方式。macOS 的应用 ID 已改为 `org.neardesk.desktop`，可能需要重新授予录屏和辅助功能权限。
-- 为兼容更名前的 M3 客户端，保留协议 3 的 ALPN `remote-assist/m3/3-stream` 和连接码前缀 `ra3:`。M1 和 M2 的连接码无法用于 M3。各里程碑验证记录保留当时的日志、路径和命令。
-- 环境变量使用 `NEARDESK_` 前缀。未设置时仍读取旧的 `RA_` 前缀，适用于编码设置 `HW`、`DRI`、`OPENH264`、`THREADS`，测试开关 `PREPROBE`、`ISOLATED_X11` 和打包参数 `BIN`、`DIST`。日志建议用 `RUST_LOG=neardesk_codec=info`，旧模块前缀 `remote_assist` 仍可用。
-
 ## Workspace 结构
 
 | Crate | 职责 |
