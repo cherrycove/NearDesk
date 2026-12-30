@@ -5,11 +5,19 @@ use std::collections::BTreeSet;
 
 use neardesk_protocol::{InputEvent, MouseButton, PhysicalKey};
 
+#[cfg(not(target_os = "macos"))]
 pub mod enigo_backend;
+#[cfg(any(test, target_os = "macos"))]
+mod mac_keys;
 pub mod mock;
+#[cfg(target_os = "macos")]
+mod quartz;
 
-pub use enigo_backend::EnigoInjector;
+#[cfg(not(target_os = "macos"))]
+pub use enigo_backend::EnigoInjector as NativeInjector;
 pub use mock::{MockInjector, RecordedAction};
+#[cfg(target_os = "macos")]
+pub use quartz::NativeInjector;
 
 /// Errors produced by input injection backends.
 #[derive(Debug, thiserror::Error)]

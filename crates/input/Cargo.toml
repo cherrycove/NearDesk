@@ -12,7 +12,12 @@ wayland = ["enigo/wayland"]
 libei = ["enigo/libei_tokio"]
 
 [dependencies]
-enigo.workspace = true
 neardesk-protocol.workspace = true
 thiserror.workspace = true
 tracing.workspace = true
+
+[target.'cfg(not(target_os = "macos"))'.dependencies]
+enigo.workspace = true
+
+[target.'cfg(target_os = "macos")'.dependencies]
+core-graphics = { version = "0.25", features = ["highsierra"] }

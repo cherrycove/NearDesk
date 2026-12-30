@@ -4,7 +4,7 @@ use neardesk_protocol::{MouseButton, PhysicalKey};
 use crate::{InputError, InputInjector};
 
 /// Cross-platform input injector backed by `enigo` (X11/x11rb & optional Wayland on Linux,
-/// CGEvent on macOS, SendInput on Windows).
+/// SendInput on Windows).
 pub struct EnigoInjector {
     enigo: Enigo,
 }
@@ -12,7 +12,6 @@ pub struct EnigoInjector {
 impl EnigoInjector {
     /// Creates a new platform `EnigoInjector`.
     ///
-    /// On macOS this requires Accessibility permission (`System Settings -> Privacy & Security -> Accessibility`).
     /// On Linux X11 this connects using pure-Rust `x11rb` (no `libxdo` dependency).
     pub fn new() -> Result<Self, InputError> {
         let settings = Settings {
@@ -90,10 +89,7 @@ fn map_key(code: PhysicalKey) -> Key {
         PhysicalKey::Enter => Key::Return,
         PhysicalKey::Backspace => Key::Backspace,
         PhysicalKey::Delete => Key::Delete,
-        #[cfg(not(target_os = "macos"))]
         PhysicalKey::Insert => Key::Insert,
-        #[cfg(target_os = "macos")]
-        PhysicalKey::Insert => Key::Help,
         PhysicalKey::Home => Key::Home,
         PhysicalKey::End => Key::End,
         PhysicalKey::PageUp => Key::PageUp,

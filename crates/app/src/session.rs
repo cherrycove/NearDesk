@@ -6,7 +6,7 @@ use crate::flow::{Abr, Activity};
 use crate::identity::Identity;
 use neardesk_capture::create_capturer;
 use neardesk_codec::{EncoderConfig, hw::Registry};
-use neardesk_input::{DisplayGeometry, EnigoInjector, SafeInputInjector};
+use neardesk_input::{DisplayGeometry, NativeInjector, SafeInputInjector};
 use neardesk_protocol::{
     CodecKind, ConnectionTicket, ControlMessage, HandshakeRequest, HandshakeResponse, InputEvent,
     KeyframeReason, PROTOCOL_VERSION, PixelFormat, VideoFrameHeader, negotiate_session,
@@ -643,7 +643,7 @@ async fn run_host_peer_loop(
         None
     } else {
         Some(SafeInputInjector::new(
-            EnigoInjector::new()?,
+            NativeInjector::new()?,
             geom,
             swap_cmd_ctrl,
         ))
@@ -700,7 +700,7 @@ async fn run_host_peer_loop(
                     }
                     // A view-only session does not need native accessibility.
                     if native && injector.is_none() && permissions.lock().control {
-                        match EnigoInjector::new() {
+                        match NativeInjector::new() {
                             Ok(backend) => injector = Some(SafeInputInjector::new(backend, geom, false)),
                             Err(e) => {
                                 tracing::warn!("unable to enable remote input: {e}");
