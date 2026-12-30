@@ -43,6 +43,8 @@ impl std::fmt::Display for ConnectionState {
 #[derive(Debug, Clone)]
 pub struct SessionTelemetry {
     pub state: ConnectionState,
+    pub deadline: Option<Instant>,
+    pub received_video: u64,
     pub pending: Option<(u64, String)>,
     pub control: bool,
     pub clipboard: bool,
@@ -78,6 +80,8 @@ impl Default for SessionTelemetry {
     fn default() -> Self {
         Self {
             state: ConnectionState::Idle,
+            deadline: None,
+            received_video: 0,
             pending: None,
             control: false,
             clipboard: true,
@@ -114,6 +118,7 @@ impl Default for SessionTelemetry {
 /// Configuration for launching a Host (screen-sharing) session.
 #[derive(Debug, Clone)]
 pub struct HostOptions {
+    pub clipboard: bool,
     pub relay: RelaySelection,
     pub force_synthetic: bool,
     pub static_pattern: bool,
@@ -126,6 +131,7 @@ pub struct HostOptions {
 /// Configuration for launching a Client (controller) session.
 #[derive(Debug, Clone)]
 pub struct ClientOptions {
+    pub clipboard: bool,
     pub mapping: Option<bool>,
     pub ticket: String,
     pub relay: RelaySelection,
@@ -177,7 +183,11 @@ impl ActiveSession {
         let mut t = self.telemetry.lock();
         if t.pending.as_ref().is_some_and(|p| p.0 == id) {
             t.pending = None;
-            t.decision = Some(allow);
+            t.decision = Some(if t.deadline.is_some_and(|end| Instant::now() >= end) {
+                None
+            } else {
+                allow
+            });
             t.changed.notify_one();
         }
     }
@@ -270,6 +280,7 @@ pub fn start_host_session(
 ) -> ActiveSession {
     let telemetry = Arc::new(Mutex::new(SessionTelemetry {
         state: ConnectionState::Connecting,
+        clipboard: opts.clipboard,
         ..Default::default()
     }));
     let (shutdown_tx, mut shutdown_rx) = watch::channel(false);
@@ -305,6 +316,12 @@ pub fn start_host_session(
 
         {
             let mut t = tel_clone.lock();
+            t.local_id = iroh::EndpointId::from_bytes(&endpoint.endpoint_id_bytes())
+                .expect("local identity")
+                .to_string()
+                .chars()
+                .take(12)
+                .collect();
             t.ticket = Some(ticket_str);
             t.state = ConnectionState::HostingWaiting;
         }
@@ -427,6 +444,7 @@ async fn run_host_peer_loop(
     let changed = {
         let mut t = telemetry.lock();
         t.state = ConnectionState::Connecting;
+        t.deadline = Some(Instant::now() + Duration::from_secs(30));
         t.pending = Some((
             rand::random(),
             conn.remote_id().to_string().chars().take(12).collect(),
@@ -909,6 +927,7 @@ pub fn start_client_session(
 ) -> ActiveSession {
     let telemetry = Arc::new(Mutex::new(SessionTelemetry {
         state: ConnectionState::Connecting,
+        clipboard: opts.clipboard,
         ..Default::default()
     }));
     let (control_tx, mut control_rx) = mpsc::unbounded_channel::<ControlMessage>();
@@ -1181,6 +1200,8 @@ pub fn start_client_session(
                         let mut t=tel_clone.lock();
                         t.fps=frames as f32/elapsed;
                         t.kbps=bytes as f32*0.008/elapsed;
+                        t.sent_bytes=stats.bytes;
+                        t.received_video+=bytes as u64;
                         t.path_kind=stats.path_kind;
                         if t.rtt_ms.is_none() { t.rtt_ms=stats.rtt_ms; }
                     }
@@ -1474,6 +1495,13 @@ mod tests {
             await_consent(&active.telemetry, Duration::from_millis(5)).await,
             None
         );
+        {
+            let mut t = active.telemetry.lock();
+            t.pending = Some((6, "peer".into()));
+            t.deadline = Some(Instant::now());
+        }
+        active.answer(6, Some(true));
+        assert_eq!(active.snapshot().decision, Some(None));
         let key = InputEvent::Key {
             code: PhysicalKey::ControlLeft,
             pressed: true,
@@ -1501,9 +1529,9 @@ mod tests {
         let mut remote = crate::input_map::RemoteInput::default();
         let mut input = eframe::egui::InputState::default();
         input.focused = true;
-        remote.forward(&input, eframe::egui::Rect::NOTHING, &active);
+        remote.forward(&input, eframe::egui::Rect::NOTHING, &active, None);
         input.focused = false;
-        remote.forward(&input, eframe::egui::Rect::NOTHING, &active);
+        remote.forward(&input, eframe::egui::Rect::NOTHING, &active, None);
         let mut last = None;
         while let Ok(msg) = rx.try_recv() {
             last = Some(msg);
@@ -1545,6 +1573,7 @@ mod tests {
         let host = start_host_session(
             &rt,
             HostOptions {
+                clipboard: true,
                 relay: RelaySelection::Disabled,
                 force_synthetic: true,
                 static_pattern: true,
@@ -1566,6 +1595,7 @@ mod tests {
             let client = start_client_session(
                 &rt,
                 ClientOptions {
+                    clipboard: true,
                     mapping: None,
                     ticket,
                     relay: RelaySelection::Disabled,
@@ -1641,6 +1671,7 @@ mod tests {
         let host = start_host_session(
             &rt,
             HostOptions {
+                clipboard: true,
                 relay: RelaySelection::Disabled,
                 force_synthetic: true,
                 static_pattern: false,
@@ -1662,6 +1693,7 @@ mod tests {
             let client = start_client_session(
                 &rt,
                 ClientOptions {
+                    clipboard: true,
                     mapping: None,
                     ticket,
                     relay: RelaySelection::Disabled,

@@ -1,6 +1,9 @@
 mod bench;
 mod clipboard;
+mod desktop;
 mod flow;
+mod fonts;
+mod history;
 mod input_map;
 mod latest_frame;
 mod render;
@@ -108,7 +111,10 @@ fn main() -> anyhow::Result<()> {
         return Ok(());
     }
     let mut native = eframe::NativeOptions {
+        centered: true,
         viewport: egui::ViewportBuilder::default()
+            .with_inner_size([840., 560.])
+            .with_min_inner_size([760., 520.])
             .with_app_id("neardesk")
             .with_icon(eframe::icon_data::from_png_bytes(include_bytes!(
                 "../../../packaging/icon.png"
@@ -125,7 +131,10 @@ fn main() -> anyhow::Result<()> {
         "NearDesk",
         native,
         Box::new(move |cc| {
+            fonts::install(&cc.egui_ctx);
+            cc.egui_ctx.set_theme(egui::Theme::Light);
             let mut app = Desktop {
+                ui: Default::default(),
                 handle,
                 opts,
                 session: None,
@@ -147,6 +156,7 @@ fn main() -> anyhow::Result<()> {
 }
 
 struct Desktop {
+    ui: desktop::State,
     handle: tokio::runtime::Handle,
     opts: Options,
     session: Option<ActiveSession>,
@@ -177,6 +187,7 @@ impl RenderStats {
 
 impl Desktop {
     fn start(&mut self, mode: Mode, ctx: &egui::Context) {
+        self.ui.begin(mode);
         let ctx = ctx.clone();
         let repaint = Arc::new(move || ctx.request_repaint());
         let o = &self.opts;
@@ -198,6 +209,7 @@ impl Desktop {
             Mode::Host => session::start_host_session(
                 &self.handle,
                 HostOptions {
+                    clipboard: self.ui.clipboard,
                     relay,
                     force_synthetic: o.synthetic,
                     static_pattern: o.static_pattern,
@@ -211,6 +223,7 @@ impl Desktop {
             Mode::Client => session::start_client_session(
                 &self.handle,
                 ClientOptions {
+                    clipboard: self.ui.clipboard,
                     mapping: o.swap_cmd_ctrl,
                     relay,
                     ticket: o.ticket.clone(),
@@ -219,205 +232,6 @@ impl Desktop {
                 repaint,
             ),
         });
-    }
-}
-
-impl eframe::App for Desktop {
-    fn ui(&mut self, ui: &mut egui::Ui, frame: &mut eframe::Frame) {
-        let Some(active) = &self.session else {
-            ui.heading("NearDesk");
-            ui.separator();
-            ui.label("Relay URL (empty for public relays)");
-            ui.text_edit_singleline(self.opts.relay_url.get_or_insert_default());
-            ui.checkbox(&mut self.opts.no_relay, "Direct connections only");
-            ui.separator();
-            ui.heading("Share this screen");
-            ui.label(
-                "Review every connection. Control shares new clipboard text both ways by default (1 MiB).",
-            );
-            ui.checkbox(&mut self.opts.synthetic, "Test pattern with input disabled");
-            if ui.button("Share screen").clicked() {
-                self.start(Mode::Host, ui.ctx());
-                return;
-            }
-            ui.separator();
-            ui.heading("Control another screen");
-            ui.label("Paste a ticket from a trusted host");
-            ui.text_edit_singleline(&mut self.opts.ticket);
-            if ui.button("Connect").clicked() {
-                self.start(Mode::Client, ui.ctx());
-            }
-            return;
-        };
-        let t = active.snapshot();
-        if let Some((id, node)) = &t.pending {
-            egui::Window::new("Incoming connection")
-                .collapsible(false)
-                .resizable(false)
-                .show(ui.ctx(), |ui| {
-                    ui.heading(format!("Authenticated NodeId {node}"));
-                    ui.label("Verify the caller. No answer within 30 seconds denies access.");
-                    ui.label(if t.clipboard {
-                        "Control also syncs NEW clipboard text both ways (1 MiB)."
-                    } else {
-                        "Clipboard disabled."
-                    });
-                    ui.horizontal_wrapped(|ui| {
-                        for (name, choice) in [
-                            ("Allow control", Some(true)),
-                            ("View only", Some(false)),
-                            ("Reject", None),
-                        ] {
-                            if ui.button(name).clicked() {
-                                active.answer(*id, choice);
-                            }
-                        }
-                    });
-                });
-        }
-        let disconnect = ui
-            .horizontal_wrapped(|ui| {
-                let exit = ui.button("Disconnect").clicked();
-                ui.strong(t.state.to_string());
-                if !t.local_id.is_empty() {
-                    ui.label(format!("My NodeId {}", t.local_id));
-                }
-                if t.state == session::ConnectionState::Connected {
-                    ui.colored_label(
-                        egui::Color32::ORANGE,
-                        egui::RichText::new(if t.control {
-                            "REMOTE CONTROL"
-                        } else {
-                            "VIEW ONLY"
-                        })
-                        .strong()
-                        .size(18.),
-                    );
-                    if t.ticket.is_some() {
-                        if ui
-                            .button(if t.control {
-                                "Switch to view only"
-                            } else {
-                                "Allow control"
-                            })
-                            .clicked()
-                        {
-                            active.set_control(!t.control);
-                        }
-                    } else {
-                        let mut mapping = t.mapping;
-                        if ui.checkbox(&mut mapping, "Cmd ↔ Ctrl").changed() {
-                            active.set_mapping(mapping);
-                            self.input = Default::default();
-                        }
-                    }
-                }
-                let mut enabled = t.clipboard;
-                if ui
-                    .checkbox(&mut enabled, "Sync new text both ways (1 MiB)")
-                    .changed()
-                {
-                    active.set_clipboard(enabled);
-                }
-                ui.label(if t.sync_epoch().is_some() {
-                    "Clipboard allowed"
-                } else {
-                    "Clipboard paused"
-                });
-                if !t.control || self.input_epoch != t.host_epoch {
-                    self.input_epoch = t.host_epoch;
-                    self.input = Default::default();
-                }
-                if t.state == session::ConnectionState::Connected {
-                    self.render.tick();
-                    let rtt = t
-                        .rtt_ms
-                        .map_or_else(|| "n/a".into(), |x| format!("{x:.1} ms"));
-                    let role = if t.ticket.is_some() { "TX" } else { "RX" };
-                    ui.label(format!("{} RTT {rtt}", t.path_kind));
-                    ui.label(format!("{role} {:.1} fps  {:.0} kbps", t.fps, t.kbps));
-                    ui.label(format!(
-                        "{}×{} {} {}",
-                        t.width, t.height, t.codec, t.pixel_format
-                    ));
-                    ui.label(format!(
-                        "enc {:.1} ms  stale {}",
-                        t.encode_ms, t.dropped_stale_frames
-                    ));
-                    if t.ticket.is_none() {
-                        ui.label(format!(
-                            "dec {:.1} ms  render {:.1} fps",
-                            t.decode_ms, self.render.fps
-                        ));
-                        ui.label(format!("upload+submit {:.2} ms", self.render.ms));
-                        ui.label(format!(
-                            "skipped {}  overwritten {}",
-                            t.skipped,
-                            self.latest.overwritten_count()
-                        ));
-                    }
-                    for (id, label) in &t.displays {
-                        if ui.selectable_label(t.selected == *id, label).clicked()
-                            && t.ticket.is_none()
-                            && *id != t.selected
-                        {
-                            active.send_input(neardesk_protocol::InputEvent::ReleaseAllModifiers);
-                            active.select_display(*id);
-                        }
-                    }
-                    if t.ticket.is_none() && ui.button("Request Keyframe").clicked() {
-                        active.request_keyframe(KeyframeReason::Manual);
-                    }
-                }
-                exit
-            })
-            .inner;
-        ui.separator();
-        if disconnect || t.state == session::ConnectionState::Idle {
-            self.session = None;
-            self.video = None;
-            self.input = Default::default();
-            return;
-        }
-        if let Some(ticket) = t.ticket {
-            if t.state == session::ConnectionState::Connected {
-                ui.heading(if t.control {
-                    "Sharing screen and input"
-                } else {
-                    "Sharing screen only"
-                });
-                return;
-            }
-            if t.state == session::ConnectionState::Connecting {
-                ui.label("Connection request in progress");
-                return;
-            }
-            ui.heading("Private connection ticket");
-            ui.label("Only share with someone you trust. Disconnect to revoke access.");
-            if t.state == session::ConnectionState::HostingWaiting
-                && ui.button("Copy Ticket").clicked()
-            {
-                ui.ctx().copy_text(ticket.clone())
-            }
-            ui.monospace(ticket);
-        } else if let Some(state) = frame.wgpu_render_state() {
-            let now = std::time::Instant::now();
-            let mut fresh = false;
-            if let Some((_, f)) = self.latest.take_latest() {
-                fresh = true;
-                render::Video::upload(&mut self.video, state, &f);
-            }
-            if let Some(video) = &self.video {
-                let rect = video.paint(ui);
-                if fresh {
-                    self.render.count += 1;
-                    self.render.ms = now.elapsed().as_secs_f32() * 1000.;
-                }
-                if t.control {
-                    ui.ctx().input(|i| self.input.forward(i, rect, active));
-                }
-            }
-        }
     }
 }
 
