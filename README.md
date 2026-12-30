@@ -59,6 +59,8 @@ cargo run --release -p remote-assist-app -- --headless-loopback-bench --frames 6
 
 ## M3 接入与打包
 
+代打包请先看[三端 Release 打包说明](docs/PACKAGING.md)，其中包含 macOS 原生构建、临时签名、验证和回传步骤。
+
 参阅[安装、权限和三端联调指南](docs/USER-GUIDE.md)与[M3 验证记录](docs/M3-VALIDATION.md)。两端使用协议 3。核对主控 NodeId，再选择允许控制、仅查看或拒绝。顶部可一键断开或切换权限。控制模式默认双向同步新复制的 UTF-8 文本（每条最多 1 MiB），处理敏感信息前取消勾选。仅查看或任一端关闭时双方暂停。主控工具栏可切换 Cmd ↔ Ctrl，跨 macOS 默认开启，CLI 用 `--swap-cmd-ctrl false` 关闭。`--auto-accept` 仅可配合进程内合成回环基准，桌面连接始终需要确认。
 
 各平台在源码根目录执行对应脚本，产物在 `target/dist`，默认使用本机构建的 release 版本。
