@@ -140,6 +140,7 @@ pub struct HostOptions {
 /// Configuration for launching a Client (controller) session.
 #[derive(Clone)]
 pub struct ClientOptions {
+    pub lifecycle: Arc<tokio::sync::Mutex<()>>,
     pub clipboard: bool,
     pub mapping: Option<bool>,
     pub ticket: String,
@@ -260,6 +261,29 @@ impl ActiveSession {
         }
     }
 
+    fn standby(&self, t: &SessionTelemetry) -> bool {
+        self.control_tx.is_none()
+            && !t.stopped
+            && t.pending.is_none()
+            && (t.state == ConnectionState::HostingWaiting
+                || (t.state == ConnectionState::Connecting && t.ticket.is_none()))
+    }
+
+    pub fn can_suspend(&self) -> bool {
+        self.standby(&self.telemetry.lock())
+    }
+
+    pub fn suspend(&self) -> bool {
+        // Claim standby under the same lock that publishes an incoming peer.
+        let mut t = self.telemetry.lock();
+        if !self.standby(&t) {
+            return false;
+        }
+        t.stopped = true;
+        let _ = self.shutdown_tx.send(true);
+        true
+    }
+
     /// Gracefully disconnects the active session and releases all remote modifiers.
     pub fn disconnect(&self) {
         let mut t = self.telemetry.lock();
@@ -372,6 +396,14 @@ pub fn start_host_session(
                 }
             };
 
+            {
+                let mut t = tel_clone.lock();
+                if t.stopped {
+                    break;
+                }
+                t.state = ConnectionState::Connecting;
+            }
+            on_repaint();
             if let Err(e) = run_host_peer_loop(
                 &mut session,
                 session_token,
@@ -987,6 +1019,11 @@ pub fn start_client_session(
     let preferences = control_tx.clone();
     let tel_clone = Arc::clone(&telemetry);
     let client_loop = async move {
+        // The desktop serializes roles through close(), without sharing credentials.
+        let _guard = opts.lifecycle.lock().await;
+        if *shutdown_rx.borrow() {
+            return;
+        }
         let ticket = match ConnectionTicket::decode_string(&opts.ticket) {
             Ok(t) => t,
             Err(e) => {
@@ -1502,6 +1539,7 @@ mod tests {
         start_client_session(
             &tokio::runtime::Handle::current(),
             ClientOptions {
+                lifecycle: Default::default(),
                 ticket,
                 clipboard: false,
                 mapping: None,
@@ -1799,6 +1837,7 @@ mod tests {
             let client = start_client_session(
                 &rt,
                 ClientOptions {
+                    lifecycle: Default::default(),
                     clipboard: true,
                     mapping: None,
                     ticket,
@@ -1898,6 +1937,7 @@ mod tests {
             let client = start_client_session(
                 &rt,
                 ClientOptions {
+                    lifecycle: Default::default(),
                     clipboard: true,
                     mapping: None,
                     ticket,

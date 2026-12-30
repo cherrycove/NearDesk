@@ -34,7 +34,7 @@ pub struct Identity {
     record: Mutex<Record>,
     storage: Option<(PathBuf, File)>,
     // Held through endpoint.close(), including when a toggle races a bind.
-    pub listener: tokio::sync::Mutex<()>,
+    pub listener: Arc<tokio::sync::Mutex<()>>,
     pub fingerprint: String,
 }
 

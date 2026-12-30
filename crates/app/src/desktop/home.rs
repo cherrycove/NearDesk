@@ -9,7 +9,7 @@ impl Desktop {
         title(ui, 0., 16., "允许控制本设备", 20., p.text);
         if switch(ui, rect(ui, 160., 4., 44., 24.), "share", sharing) {
             if sharing {
-                self.stop(ui)
+                self.stop(ui.ctx())
             } else if self.session.is_none() {
                 self.start(Mode::Host, ui.ctx())
             }
@@ -255,17 +255,16 @@ impl Desktop {
             self.opts.ticket.clear()
         }
         let connect = rect(ui, w - 128., iy, 128., 44.);
-        if self.opts.ticket.trim().is_empty() || self.session.is_some() {
+        if !self.can_dial() {
             fill(ui, connect, 10., BLUE.gamma_multiply(0.42));
             centered(ui, connect, "连接", 16., WHITE);
-            if sharing {
+            if sharing && self.session.as_ref().is_some_and(|s| !s.can_suspend()) {
                 ui.interact(connect, ui.id().with("busy"), Sense::hover())
-                    .on_hover_text("请先关闭本机共享");
+                    .on_hover_text("有接入请求或正在共享，请先结束当前连接");
             }
         } else if button(ui, connect, "连接", BLUE)
             || (edit.lost_focus() && ui.ctx().input(|i| i.key_pressed(Key::Enter)))
         {
-            self.opts.ticket = self.opts.ticket.trim().to_owned();
             self.start(Mode::Client, ui.ctx())
         }
         if check(
