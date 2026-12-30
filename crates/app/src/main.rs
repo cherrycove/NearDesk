@@ -4,8 +4,10 @@ mod desktop;
 mod flow;
 mod fonts;
 mod history;
+mod identity;
 mod input_map;
 mod latest_frame;
+mod permissions;
 mod render;
 mod session;
 
@@ -133,17 +135,7 @@ fn main() -> anyhow::Result<()> {
         Box::new(move |cc| {
             fonts::install(&cc.egui_ctx);
             cc.egui_ctx.set_theme(egui::Theme::Light);
-            let mut app = Desktop {
-                ui: Default::default(),
-                handle,
-                opts,
-                session: None,
-                latest: Default::default(),
-                video: None,
-                render: Default::default(),
-                input: Default::default(),
-                input_epoch: 0,
-            };
+            let mut app = Desktop::new(handle, opts);
             if let Some(mode) = app.opts.mode
                 && (mode == Mode::Host || !app.opts.ticket.is_empty())
             {
@@ -156,6 +148,10 @@ fn main() -> anyhow::Result<()> {
 }
 
 struct Desktop {
+    permissions: Option<permissions::Permissions>,
+    identity: Option<Arc<identity::Identity>>,
+    refreshing: bool,
+    resume_host_after_client: bool,
     ui: desktop::State,
     handle: tokio::runtime::Handle,
     opts: Options,
@@ -186,7 +182,43 @@ impl RenderStats {
 }
 
 impl Desktop {
+    fn new(handle: tokio::runtime::Handle, opts: Options) -> Self {
+        Self {
+            permissions: permissions::Permissions::detect(),
+            resume_host_after_client: false,
+            identity: identity::Identity::desktop().ok(),
+            refreshing: false,
+            ui: Default::default(),
+            handle,
+            opts,
+            session: None,
+            latest: Default::default(),
+            video: None,
+            render: Default::default(),
+            input: Default::default(),
+            input_epoch: 0,
+        }
+    }
+    fn can_dial(&self) -> bool {
+        !self.opts.ticket.trim().is_empty()
+            && self.session.as_ref().is_none_or(ActiveSession::can_suspend)
+    }
     fn start(&mut self, mode: Mode, ctx: &egui::Context) {
+        if mode == Mode::Client {
+            if self.opts.ticket.trim().is_empty() {
+                return;
+            }
+            if let Some(active) = &self.session {
+                if !active.suspend() {
+                    return;
+                }
+                self.resume_host_after_client = true;
+                self.refreshing = false;
+            }
+            self.opts.ticket = self.opts.ticket.trim().to_owned();
+        } else if self.session.is_some() {
+            return;
+        }
         self.ui.begin(mode);
         let ctx = ctx.clone();
         let repaint = Arc::new(move || ctx.request_repaint());
@@ -209,6 +241,16 @@ impl Desktop {
             Mode::Host => session::start_host_session(
                 &self.handle,
                 HostOptions {
+                    identity: {
+                        if self.identity.is_none() {
+                            self.identity = identity::Identity::desktop().ok();
+                        }
+                        let Some(identity) = self.identity.clone() else {
+                            self.ui.notify("无法加载身份，请关闭其他实例并检查配置权限");
+                            return;
+                        };
+                        identity
+                    },
                     clipboard: self.ui.clipboard,
                     relay,
                     force_synthetic: o.synthetic,
@@ -223,6 +265,11 @@ impl Desktop {
             Mode::Client => session::start_client_session(
                 &self.handle,
                 ClientOptions {
+                    lifecycle: self
+                        .identity
+                        .as_ref()
+                        .map(|id| id.listener.clone())
+                        .unwrap_or_default(),
                     clipboard: self.ui.clipboard,
                     mapping: o.swap_cmd_ctrl,
                     relay,

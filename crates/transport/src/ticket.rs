@@ -9,18 +9,18 @@ use crate::RelaySelection;
 pub(super) fn relays(
     mode: &RelaySelection,
     configured: &[String],
-    mut home: impl Iterator<Item = String>,
+    home: impl Iterator<Item = String>,
 ) -> Vec<String> {
     if matches!(mode, RelaySelection::Disabled) {
         return Vec::new();
     }
     let Some(first) = configured.first() else {
-        return home.next().into_iter().collect();
+        return home.min().into_iter().collect();
     };
     let mut urls = vec![first.clone()];
     // The endpoint can actually be listening on a different configured relay.
     if configured.len() > 1
-        && let Some(active) = home.find(|url| configured.contains(url))
+        && let Some(active) = home.filter(|url| configured.contains(url)).min()
         && active != *first
     {
         urls.push(active);

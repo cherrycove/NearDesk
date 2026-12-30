@@ -149,7 +149,7 @@ impl Desktop {
                 disconnect = a.clicked();
             });
         if disconnect {
-            self.stop(ui);
+            self.stop(ui.ctx());
             return;
         }
         let active = self.session.as_ref().unwrap();

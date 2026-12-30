@@ -74,7 +74,7 @@ impl State {
         self.diagnostics = false;
         self.displays = false;
     }
-    fn notify(&mut self, text: &'static str) {
+    pub(super) fn notify(&mut self, text: &'static str) {
         self.message = Some((text, Instant::now()))
     }
     fn theme(&mut self, ui: &Ui) {
@@ -181,21 +181,11 @@ impl eframe::App for Desktop {
         if t.pending.is_some() {
             self.ui.reveal = false;
         }
-        if let Status::Error(e) = &t.state {
-            self.ui.notify(if e.starts_with("invalid ticket") {
-                "连接码无效，请重新粘贴"
-            } else if e.starts_with("bind") {
-                "网络初始化失败，请检查中继地址和网络"
-            } else if self.ui.host {
-                "无法共享，请检查屏幕录制及输入权限"
-            } else {
-                "连接失败、请求被拒绝或超时，请核对连接码和网络"
-            });
-            self.stop(ui);
-        } else if self.session.is_some() && t.state == Status::Idle {
-            self.stop(ui);
-            self.ui.notify("连接已结束")
+        if self.refreshing && t.ticket.is_some() {
+            self.refreshing = false;
+            self.ui.notify("已刷新连接码，旧连接码已失效");
         }
+        self.handle_end(ui.ctx(), &t);
         if connected && !self.ui.host {
             if !self.ui.recorded {
                 self.ui.recorded = true;
@@ -233,8 +223,9 @@ impl eframe::App for Desktop {
                 });
             if let Some((id, node)) = &t.pending
                 && let Some(active) = &self.session
+                && consent(ui.ctx(), &p, active, &t, *id, node)
             {
-                consent(ui.ctx(), &p, active, &t, *id, node);
+                self.refresh_code(ui);
             }
             if !self.ui.host && self.session.is_some() {
                 Modal::new("connecting".into())
@@ -279,7 +270,7 @@ impl eframe::App for Desktop {
                         outline(ui, cancel, 9., p.edge);
                         centered(ui, cancel, "取消连接", 15., p.text);
                         if a.clicked() {
-                            self.stop(ui)
+                            self.stop(ui.ctx())
                         }
                     });
             }
@@ -306,16 +297,70 @@ impl eframe::App for Desktop {
     }
 }
 impl Desktop {
-    fn stop(&mut self, ui: &Ui) {
+    fn refresh_code(&mut self, ui: &Ui) {
+        let listening = self.ui.host && self.session.is_some();
+        if listening {
+            self.stop(ui.ctx());
+        }
+        self.ui.copied = None;
+        if self.identity.is_none() {
+            self.identity = crate::identity::Identity::desktop().ok();
+        }
+        if self
+            .identity
+            .as_ref()
+            .is_none_or(|id| id.refresh().is_err())
+        {
+            self.ui
+                .notify("刷新失败，旧码未撤销，请检查配置权限或其他实例");
+        } else if listening {
+            self.refreshing = true;
+            self.start(Mode::Host, ui.ctx());
+        } else {
+            self.ui.notify("已刷新连接码，旧连接码已失效");
+        }
+    }
+    fn handle_end(&mut self, ctx: &Context, t: &SessionTelemetry) {
+        if let Status::Error(e) = &t.state {
+            let message = if self.refreshing {
+                "旧码已撤销，新监听启动失败，请重新开启共享"
+            } else if e.starts_with("identity") {
+                "无法保存本机身份，已停止共享"
+            } else if e == "expired ticket" {
+                "连接码已失效，请向对方索取新码"
+            } else if e == "access denied" {
+                "对方已拒绝请求或确认超时"
+            } else if e == "missing relay" {
+                "连接码缺少中继，请等对方中继就绪后重新复制，或配置自定义中继"
+            } else if e.starts_with("invalid ticket") {
+                "连接码无效，请重新粘贴"
+            } else if e.starts_with("bind") {
+                "网络初始化失败，请检查中继地址和网络"
+            } else if self.ui.host {
+                "无法共享，请检查屏幕录制及输入权限"
+            } else {
+                "连接失败、请求被拒绝或超时，请核对连接码和网络"
+            };
+            self.stop(ctx);
+            self.ui.notify(message);
+        } else if self.session.is_some() && t.state == Status::Idle {
+            self.stop(ctx);
+            self.ui.notify("连接已结束")
+        }
+    }
+    fn stop(&mut self, ctx: &Context) {
+        self.refreshing = false;
         self.session = None;
         self.video = None;
         self.input = Default::default();
         self.ui.reveal = false;
-        if ui.ctx().input(|i| i.viewport().fullscreen.unwrap_or(false)) {
-            ui.ctx()
-                .send_viewport_cmd(ViewportCommand::Fullscreen(false))
+        if std::mem::take(&mut self.resume_host_after_client) {
+            self.start(Mode::Host, ctx);
         }
-        ui.ctx().request_repaint();
+        if ctx.input(|i| i.viewport().fullscreen.unwrap_or(false)) {
+            ctx.send_viewport_cmd(ViewportCommand::Fullscreen(false))
+        }
+        ctx.request_repaint();
     }
     fn toggle_clipboard(&mut self) {
         self.ui.clipboard = !self.ui.clipboard;
@@ -359,7 +404,7 @@ impl Desktop {
             a.set_control(!t.control)
         }
         if button(ui, rect(ui, w - 90., 4., 86., 32.), "断开", RED) {
-            self.stop(ui)
+            self.stop(ui.ctx())
         }
     }
 }
@@ -368,7 +413,10 @@ fn mask(ticket: &str) -> String {
     if ticket.len() < 20 || !ticket.is_ascii() {
         return "ra3:…".into();
     }
-    format!("{}…{}", &ticket[..10], &ticket[ticket.len() - 6..])
+    // The suffix of a real ticket contains the token. Show a short digest
+    // instead, so rotation is visible without revealing token bytes.
+    let tag = blake3::hash(ticket.as_bytes()).to_hex();
+    format!("ra3:•••••• · {}", &tag[..6])
 }
 fn mono(ui: &Ui, x: f32, y: f32, text: &str, size: f32, c: Color32) {
     ui.painter().text(
@@ -386,7 +434,8 @@ fn consent(
     t: &SessionTelemetry,
     id: u64,
     node: &str,
-) {
+) -> bool {
+    let mut refresh = false;
     let left = t.deadline.map_or(0., |d| {
         d.saturating_duration_since(Instant::now()).as_secs_f32()
     });
@@ -407,6 +456,13 @@ fn consent(
                 Icon::Shield,
                 rect(ui, 0., 1., 28., 28.).center(),
                 28.,
+                p.accent,
+            );
+            refresh = tool(
+                ui,
+                rect(ui, 376., 0., 32., 32.),
+                "拒绝并刷新连接码",
+                Icon::Refresh,
                 p.accent,
             );
             title(ui, 39., 15., "收到远程协助请求", 20., p.text);
@@ -452,6 +508,7 @@ fn consent(
                 active.answer(id, None)
             }
         });
+    refresh
 }
 
 #[test]
@@ -464,6 +521,134 @@ fn session_ui_resets_secrets_and_diagnostics() {
     };
     state.begin(Mode::Client);
     assert!(!state.reveal && !state.diagnostics && state.copied.is_none());
-    assert_eq!(mask("ra3:012345secretabcdef"), "ra3:012345…abcdef");
+    let preview = mask("ra3:012345secretabcdef");
+    assert!(!preview.contains("abcdef"));
+    assert_ne!(preview, mask("ra3:012345secretghijkl"));
     assert!(!mask("短码").contains('短'));
+}
+
+#[cfg(test)]
+mod standby_tests {
+    use super::*;
+    use clap::Parser;
+
+    fn desktop() -> Desktop {
+        Desktop::new(
+            tokio::runtime::Handle::current(),
+            crate::Options::parse_from([
+                "test",
+                "--no-relay",
+                "--synthetic",
+                "--width",
+                "320",
+                "--height",
+                "180",
+            ]),
+        )
+    }
+    fn snapshot(app: &Desktop) -> SessionTelemetry {
+        app.session.as_ref().unwrap().snapshot()
+    }
+    async fn wait(app: &Desktop, ready: impl Fn(&SessionTelemetry) -> bool) -> SessionTelemetry {
+        tokio::time::timeout(Duration::from_secs(12), async {
+            loop {
+                let t = snapshot(app);
+                if ready(&t) {
+                    return t;
+                }
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .expect("desktop transition timed out")
+    }
+    async fn waiting(app: &Desktop) -> String {
+        wait(app, |t| t.state == Status::HostingWaiting)
+            .await
+            .ticket
+            .unwrap()
+    }
+    #[tokio::test]
+    async fn precise_connection_errors() {
+        let mut app = desktop();
+        let ctx = Context::default();
+        for (error, hint) in [
+            ("missing relay", "缺少中继"),
+            ("expired ticket", "失效"),
+            ("access denied", "拒绝"),
+        ] {
+            let mut t = SessionTelemetry::default();
+            t.state = Status::Error(error.into());
+            app.handle_end(&ctx, &t);
+            assert!(app.ui.message.unwrap().0.contains(hint));
+        }
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 3)]
+    async fn standby_dial_and_restore() {
+        let ctx = Context::default();
+        let mut app = desktop();
+        app.opts.ticket = "invalid".into();
+        app.start(Mode::Client, &ctx);
+        assert!(!app.can_dial());
+        let failure = wait(&app, |t| matches!(t.state, Status::Error(_))).await;
+        app.handle_end(&ctx, &failure);
+        assert!(app.session.is_none());
+        app.start(Mode::Host, &ctx);
+        assert!(app.can_dial());
+        let code = waiting(&app).await;
+        let port = app.identity.as_ref().unwrap().credentials().1.unwrap();
+        app.opts.ticket = "  ".into();
+        assert!(!app.can_dial());
+        app.opts.ticket = "invalid".into();
+        assert!(app.can_dial());
+        app.start(Mode::Client, &ctx);
+        let failure = wait(&app, |t| matches!(t.state, Status::Error(_))).await;
+        assert!(std::net::UdpSocket::bind(("0.0.0.0", port)).is_ok());
+        app.handle_end(&ctx, &failure);
+        assert!(app.ui.message.is_some());
+        assert!(waiting(&app).await == code);
+        for action in ["cancel", "reject", "disconnect", "remote"] {
+            let mut peer = desktop();
+            peer.start(Mode::Host, &ctx);
+            app.opts.ticket = waiting(&peer).await;
+            app.start(Mode::Client, &ctx);
+            assert!(!app.can_dial() && app.resume_host_after_client);
+            let id = wait(&peer, |t| t.pending.is_some())
+                .await
+                .pending
+                .unwrap()
+                .0;
+            peer.opts.ticket = code.clone();
+            peer.start(Mode::Client, &ctx);
+            assert!(!peer.can_dial() && peer.ui.host && snapshot(&peer).pending.is_some());
+            match action {
+                "cancel" => app.stop(&ctx),
+                "reject" => {
+                    peer.session.as_ref().unwrap().answer(id, None);
+                    let error = wait(&app, |t| matches!(t.state, Status::Error(_))).await;
+                    app.handle_end(&ctx, &error);
+                }
+                _ => {
+                    peer.session
+                        .as_ref()
+                        .unwrap()
+                        .answer(id, Some(action == "remote"));
+                    assert!(!peer.can_dial());
+                    wait(&app, |t| t.state == Status::Connected).await;
+                    peer.start(Mode::Client, &ctx);
+                    assert!(peer.ui.host && !peer.can_dial());
+                    if action == "disconnect" {
+                        app.stop(&ctx);
+                    } else {
+                        peer.stop(&ctx);
+                        let idle = wait(&app, |t| t.state == Status::Idle).await;
+                        app.handle_end(&ctx, &idle);
+                    }
+                }
+            }
+            assert!(!app.resume_host_after_client && app.ui.host);
+            assert!(waiting(&app).await == code);
+        }
+    }
 }

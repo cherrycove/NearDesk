@@ -1,4 +1,5 @@
 use super::*;
+use crate::permissions::{Pane, Permissions};
 
 impl Desktop {
     pub(super) fn home(&mut self, ui: &mut Ui, t: &SessionTelemetry, p: &Palette) {
@@ -9,7 +10,7 @@ impl Desktop {
         title(ui, 0., 16., "允许控制本设备", 20., p.text);
         if switch(ui, rect(ui, 160., 4., 44., 24.), "share", sharing) {
             if sharing {
-                self.stop(ui)
+                self.stop(ui.ctx())
             } else if self.session.is_none() {
                 self.start(Mode::Host, ui.ctx())
             }
@@ -49,12 +50,36 @@ impl Desktop {
             if sharing && !t.local_id.is_empty() {
                 &t.local_id
             } else {
-                "----  ----  ----"
+                self.identity
+                    .as_ref()
+                    .map_or("身份不可用", |id| id.fingerprint.as_str())
             },
             17.,
             p.text,
         );
         label(ui, split + 20., ch + 26., "仅发给信任的人", 12., p.sub);
+        if (!sharing || t.ticket.is_some())
+            && tool(
+                ui,
+                rect(
+                    ui,
+                    if sharing { 131. } else { split - 43. },
+                    if sharing { ch + 11. } else { 63. },
+                    30.,
+                    30.,
+                ),
+                if live {
+                    "断开并刷新连接码"
+                } else {
+                    "刷新连接码，作废旧码"
+                },
+                Icon::Refresh,
+                p.accent,
+            )
+        {
+            self.refresh_code(ui);
+            return;
+        }
         if sharing && let Some(ticket) = &t.ticket {
             let copied = self
                 .ui
@@ -104,7 +129,14 @@ impl Desktop {
                         && cb.set_text(ticket.clone()).is_ok()
                     {
                         self.ui.system_clipboard = Some(cb);
-                        self.ui.copied = Some(Instant::now())
+                        self.ui.copied = Some(Instant::now());
+                        if t.relay_enabled && !t.relay_ready {
+                            self.ui.notify(if t.relay_only {
+                                "已复制（仅中继模式，请等待中继连接后再使用）"
+                            } else {
+                                "已复制（暂未连上中继，仅限同局域网，跨 4G 请稍候或配置自定义中继）"
+                            });
+                        }
                     } else {
                         self.ui.notify("无法写入系统剪贴板")
                     }
@@ -114,7 +146,7 @@ impl Desktop {
                         .frame(Frame::NONE.fill(p.bg).inner_margin(22).corner_radius(14.))
                         .show(ui.ctx(), |ui| {
                             ui.set_width(430.);
-                            ui.heading("本次私有连接码");
+                            ui.heading("私有连接码");
                             ui.add_space(10.);
                             ScrollArea::vertical().max_height(260.).show(ui, |ui| {
                                 ui.add(Label::new(RichText::new(ticket).monospace()).wrap());
@@ -129,7 +161,7 @@ impl Desktop {
                         });
                 }
             } else {
-                label(ui, 20., ch + 26., "断开后本次连接码失效", 12., p.sub);
+                label(ui, 20., ch + 26., "刷新将断开连接", 12., p.sub);
             }
         } else {
             label(
@@ -139,10 +171,20 @@ impl Desktop {
                 if sharing {
                     "正在初始化网络…"
                 } else {
-                    "打开上方开关即可生成本次私有连接码"
+                    "打开上方开关即可开始监听"
                 },
                 if w < 550. { 14. } else { 15. },
                 p.text,
+            );
+        }
+        if !sharing {
+            label(
+                ui,
+                20.,
+                ch + 26.,
+                "（连接码将保持不变，可随时点击刷新作废旧码）",
+                12.,
+                p.sub,
             );
         }
         if check(
@@ -153,6 +195,34 @@ impl Desktop {
             p,
         ) {
             self.toggle_clipboard()
+        }
+        if sharing {
+            let (label_text, color) = if !t.relay_enabled {
+                ("仅直连 · 局域网模式", p.sub)
+            } else if t.relay_ready {
+                ("已连中继 · 支持跨公网/4G", p.ok)
+            } else {
+                let amber = if self.ui.dark {
+                    Color32::from_rgb(255, 201, 75)
+                } else {
+                    Color32::from_rgb(171, 109, 0)
+                };
+                (
+                    if t.relay_only {
+                        "等待中继 · 暂不可连接"
+                    } else {
+                        "等待中继 · 当前仅限局域网"
+                    },
+                    amber,
+                )
+            };
+            ui.painter().text(
+                ui.max_rect().min + vec2(w, ch + 76.),
+                Align2::RIGHT_CENTER,
+                label_text,
+                FontId::proportional(13.),
+                color,
+            );
         }
         let bottom = h - 70.;
         let lower = ((ch + 110. + bottom - 145.) * 0.5).round().max(ch + 116.);
@@ -221,17 +291,16 @@ impl Desktop {
             self.opts.ticket.clear()
         }
         let connect = rect(ui, w - 128., iy, 128., 44.);
-        if self.opts.ticket.trim().is_empty() || self.session.is_some() {
+        if !self.can_dial() {
             fill(ui, connect, 10., BLUE.gamma_multiply(0.42));
             centered(ui, connect, "连接", 16., WHITE);
-            if sharing {
+            if sharing && self.session.as_ref().is_some_and(|s| !s.can_suspend()) {
                 ui.interact(connect, ui.id().with("busy"), Sense::hover())
-                    .on_hover_text("请先关闭本机共享");
+                    .on_hover_text("有接入请求或正在共享，请先结束当前连接");
             }
         } else if button(ui, connect, "连接", BLUE)
             || (edit.lost_focus() && ui.ctx().input(|i| i.key_pressed(Key::Enter)))
         {
-            self.opts.ticket = self.opts.ticket.trim().to_owned();
             self.start(Mode::Client, ui.ctx())
         }
         if check(
@@ -246,6 +315,10 @@ impl Desktop {
             } else {
                 Some(false)
             }
+        }
+        if let Some(status) = self.permissions.filter(|s| s.missing()) {
+            self.permission_card(ui, p, bottom, w, status);
+            return;
         }
         let cw = (w - 24.) / 3.;
         for (i, (symbol, name, value)) in [
@@ -291,5 +364,59 @@ impl Desktop {
                 }
             }
         }
+    }
+
+    fn permission_card(&mut self, ui: &mut Ui, p: &Palette, y: f32, w: f32, status: Permissions) {
+        fill(ui, rect(ui, 0., y, w, 76.), 10., p.card);
+        let access = |granted| {
+            if granted {
+                ("已授权", p.ok)
+            } else {
+                ("未授权", RED)
+            }
+        };
+        for (x, name, granted, action, pane) in [
+            (
+                12.,
+                "录屏与系统录音",
+                status.screen,
+                "打开录屏设置",
+                Pane::Screen,
+            ),
+            (
+                w * 0.42,
+                "辅助功能",
+                status.accessibility,
+                "打开辅助功能设置",
+                Pane::Accessibility,
+            ),
+        ] {
+            let (state, color) = access(granted);
+            let name_rect = label(ui, x, y + 14., name, 13., p.text);
+            label(ui, x + name_rect.width() + 8., y + 14., state, 12., color);
+            let r = rect(ui, x - 4., y + 24., 128., 23.);
+            let response = hit(ui, r, action);
+            if response.hovered() {
+                fill(ui, r, 5., p.tint);
+            }
+            label(ui, x, y + 35., action, 13., p.accent);
+            if response.clicked() && !pane.open() {
+                self.ui.notify("无法打开系统设置，请手动前往隐私与安全性");
+            }
+        }
+        if button(ui, rect(ui, w - 104., y + 9., 92., 32.), "重新检测", BLUE) {
+            self.permissions = Permissions::detect();
+            if self.permissions.is_some_and(|s| !s.missing()) {
+                self.ui.notify("权限已就绪，录屏授权后请重启 NearDesk");
+            }
+        }
+        label(
+            ui,
+            12.,
+            y + 60.,
+            "授权录屏后请重启应用。重装后仍缺权限，请先点减号移除旧条目再添加。",
+            12.,
+            p.sub,
+        );
     }
 }
