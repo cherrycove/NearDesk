@@ -128,7 +128,14 @@ impl Desktop {
                         && cb.set_text(ticket.clone()).is_ok()
                     {
                         self.ui.system_clipboard = Some(cb);
-                        self.ui.copied = Some(Instant::now())
+                        self.ui.copied = Some(Instant::now());
+                        if t.relay_enabled && !t.relay_ready {
+                            self.ui.notify(if t.relay_only {
+                                "已复制（仅中继模式，请等待中继连接后再使用）"
+                            } else {
+                                "已复制（暂未连上中继，仅限同局域网，跨 4G 请稍候或配置自定义中继）"
+                            });
+                        }
                     } else {
                         self.ui.notify("无法写入系统剪贴板")
                     }
@@ -187,6 +194,34 @@ impl Desktop {
             p,
         ) {
             self.toggle_clipboard()
+        }
+        if sharing {
+            let (label_text, color) = if !t.relay_enabled {
+                ("仅直连 · 局域网模式", p.sub)
+            } else if t.relay_ready {
+                ("已连中继 · 支持跨公网/4G", p.ok)
+            } else {
+                let amber = if self.ui.dark {
+                    Color32::from_rgb(255, 201, 75)
+                } else {
+                    Color32::from_rgb(171, 109, 0)
+                };
+                (
+                    if t.relay_only {
+                        "等待中继 · 暂不可连接"
+                    } else {
+                        "等待中继 · 当前仅限局域网"
+                    },
+                    amber,
+                )
+            };
+            ui.painter().text(
+                ui.max_rect().min + vec2(w, ch + 76.),
+                Align2::RIGHT_CENTER,
+                label_text,
+                FontId::proportional(13.),
+                color,
+            );
         }
         let bottom = h - 70.;
         let lower = ((ch + 110. + bottom - 145.) * 0.5).round().max(ch + 116.);

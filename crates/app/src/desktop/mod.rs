@@ -326,6 +326,12 @@ impl Desktop {
                 "旧码已撤销，新监听启动失败，请重新开启共享"
             } else if e.starts_with("identity") {
                 "无法保存本机身份，已停止共享"
+            } else if e == "expired ticket" {
+                "连接码已失效，请向对方索取新码"
+            } else if e == "access denied" {
+                "对方已拒绝请求或确认超时"
+            } else if e == "missing relay" {
+                "连接码缺少中继，请等对方中继就绪后重新复制，或配置自定义中继"
             } else if e.starts_with("invalid ticket") {
                 "连接码无效，请重新粘贴"
             } else if e.starts_with("bind") {
@@ -562,6 +568,22 @@ mod standby_tests {
             .ticket
             .unwrap()
     }
+    #[tokio::test]
+    async fn precise_connection_errors() {
+        let mut app = desktop();
+        let ctx = Context::default();
+        for (error, hint) in [
+            ("missing relay", "缺少中继"),
+            ("expired ticket", "失效"),
+            ("access denied", "拒绝"),
+        ] {
+            let mut t = SessionTelemetry::default();
+            t.state = Status::Error(error.into());
+            app.handle_end(&ctx, &t);
+            assert!(app.ui.message.unwrap().0.contains(hint));
+        }
+    }
+
     #[tokio::test(flavor = "multi_thread", worker_threads = 3)]
     async fn standby_dial_and_restore() {
         let ctx = Context::default();

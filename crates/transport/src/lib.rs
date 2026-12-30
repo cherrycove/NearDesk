@@ -124,6 +124,13 @@ pub struct TransportEndpoint {
 impl TransportEndpoint {
     /// Binds a new iroh QUIC endpoint with the requested relay configuration.
     pub async fn bind(config: TransportConfig) -> Result<Self, TransportError> {
+        let ep = Self::bind_inner(config, None).await?;
+        ep.wait_discovery().await;
+        Ok(ep)
+    }
+
+    /// Bind the dialer before its cancellable discovery phase.
+    pub async fn bind_client(config: TransportConfig) -> Result<Self, TransportError> {
         Self::bind_inner(config, None).await
     }
 
@@ -198,16 +205,26 @@ impl TransportEndpoint {
                         });
                     }
                     configured_relays.push(url.to_string());
-                    parsed.push(url);
+                    // Loopback dev relays provide HTTP only. Probing their
+                    // default public QUIC port delays shutdown and cannot
+                    // discover a public mapping on the loopback interface.
+                    let local = url.scheme() == "http"
+                        && url.host_str().is_some_and(|host| {
+                            matches!(host, "localhost" | "127.0.0.1" | "[::1]")
+                        });
+                    parsed.push(if local {
+                        iroh::RelayConfig::new(url, None)
+                    } else {
+                        url.into()
+                    });
                 }
                 let mut builder = Endpoint::builder(presets::Minimal);
                 if matches!(config.relay, RelaySelection::RelayOnly(_)) {
                     builder = builder.clear_ip_transports();
                 }
-                builder.relay_mode(RelayMode::custom(parsed))
+                builder.relay_mode(RelayMode::Custom(parsed.into_iter().collect()))
             }
         };
-        let persistent = host.is_some();
         if let Some((key, port)) = host {
             builder = builder.secret_key(key);
             if !matches!(config.relay, RelaySelection::RelayOnly(_)) {
@@ -228,28 +245,56 @@ impl TransportEndpoint {
             .await
             .map_err(|e| TransportError::Bind(e.to_string()))?;
 
-        // Wait briefly for relay/address discovery when relay is enabled (non-fatal if offline).
-        if !matches!(config.relay, RelaySelection::Disabled) {
-            let _ = tokio::time::timeout(Duration::from_millis(1200), endpoint.online()).await;
-        }
+        Ok(Self {
+            endpoint,
+            config,
+            configured_relays,
+        })
+    }
 
-        if persistent && !matches!(config.relay, RelaySelection::RelayOnly(_)) {
-            // Local interfaces may arrive after bind or relay selection.
-            let mut previous = endpoint.addr();
+    /// Wait for the initial route set. The desktop can cancel this separately
+    /// from binding, so it can still explicitly close the endpoint.
+    pub async fn wait_discovery(&self) {
+        if !matches!(self.config.relay, RelaySelection::Disabled) {
+            let _ = tokio::time::timeout(Duration::from_millis(4500), self.endpoint.online()).await;
+        }
+        if !matches!(self.config.relay, RelaySelection::RelayOnly(_)) {
+            let mut previous = self.endpoint.addr();
             for _ in 0..12 {
                 tokio::time::sleep(Duration::from_millis(50)).await;
-                let current = endpoint.addr();
+                let current = self.endpoint.addr();
                 if current == previous && current.ip_addrs().next().is_some() {
                     break;
                 }
                 previous = current;
             }
         }
-        Ok(Self {
-            endpoint,
-            config,
-            configured_relays,
-        })
+    }
+
+    /// Observe both changes to the advertised addresses and relay transport
+    /// state. A selected home relay does not imply a connected transport.
+    pub async fn watch_routes(
+        &self,
+        token: [u8; 16],
+        mut publish: impl FnMut(ConnectionTicket, bool),
+    ) {
+        let mut addresses = self.endpoint.watch_addr();
+        let mut status = self.endpoint.home_relay_status();
+        loop {
+            let addr = addresses.get();
+            let connected: Vec<_> = status
+                .get()
+                .into_iter()
+                .filter(|s| s.is_connected())
+                .map(|s| s.url().to_string())
+                .collect();
+            let ready = !connected.is_empty();
+            publish(self.ticket_for(token, addr, connected), ready);
+            tokio::select! {
+                result=addresses.updated()=>if result.is_err(){break;},
+                result=status.updated()=>if result.is_err(){break;},
+            }
+        }
     }
 
     /// Returns this endpoint's Ed25519 public key bytes.
@@ -262,15 +307,26 @@ impl TransportEndpoint {
     /// selected relay and direct address hints. This does not restrict iroh discovery.
     #[must_use]
     pub fn create_ticket(&self, session_token: [u8; 16]) -> ConnectionTicket {
-        let addr = self.endpoint.addr();
-        // A home relay can be selected before it is connected and advertised.
-        let home = self.endpoint.home_relay_status().get();
+        let connected = self
+            .endpoint
+            .home_relay_status()
+            .get()
+            .into_iter()
+            .filter(|s| s.is_connected())
+            .map(|s| s.url().to_string())
+            .collect();
+        self.ticket_for(session_token, self.endpoint.addr(), connected)
+    }
+    fn ticket_for(
+        &self,
+        session_token: [u8; 16],
+        addr: EndpointAddr,
+        connected: Vec<String>,
+    ) -> ConnectionTicket {
         let relay_urls = ticket::relays(
             &self.config.relay,
             &self.configured_relays,
-            addr.relay_urls()
-                .chain(home.iter().map(|status| status.url()))
-                .map(ToString::to_string),
+            connected.into_iter(),
         );
         let direct_addrs = ticket::direct(
             &self.config.relay,
@@ -791,4 +847,37 @@ mod tests {
         client.close().await;
         Ok(())
     }
+}
+
+#[cfg(test)]
+#[tokio::test]
+async fn late_external_address_updates_live_ticket() -> anyhow::Result<()> {
+    let ep = TransportEndpoint::bind(TransportConfig {
+        relay: RelaySelection::Disabled,
+        ..Default::default()
+    })
+    .await?;
+    let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+    let token = [42; 16];
+    let future = ep.watch_routes(token, |ticket, ready| {
+        assert!(
+            !ready && ticket.session_token == token && ticket.endpoint_id == ep.endpoint_id_bytes()
+        );
+        let _ = tx.send(ticket);
+    });
+    let exercise = async {
+        let late = "203.0.113.12:49130".parse().unwrap();
+        let first = rx.recv().await.unwrap();
+        assert!(!first.direct_addrs.contains(&late));
+        ep.endpoint.add_external_addr(late).await;
+        while !rx.recv().await.unwrap().direct_addrs.contains(&late) {}
+        assert!(ep.endpoint.remove_external_addr(&late).await);
+        while rx.recv().await.unwrap().direct_addrs.contains(&late) {}
+    };
+    tokio::select! {
+        _=future=>panic!("unexpected watcher shutdown"),
+        result=tokio::time::timeout(Duration::from_secs(8),exercise)=>result?,
+    }
+    ep.close().await;
+    Ok(())
 }
